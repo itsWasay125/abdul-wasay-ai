@@ -4,7 +4,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { PDFParse } from 'pdf-parse';
 import {
   createOwnerToken,
   extractBearerToken,
@@ -299,9 +298,11 @@ app.post('/api/documents/pdf', async (req, res) => {
 
   const cleanBase64 = dataBase64.includes(',') ? dataBase64.split(',')[1] : dataBase64;
   const buffer = Buffer.from(cleanBase64, 'base64');
-  const parser = new PDFParse({ data: buffer });
 
+  let parser: { getText: () => Promise<{ text?: string }>; destroy: () => Promise<void> } | null = null;
   try {
+    const { PDFParse } = await import('pdf-parse');
+    parser = new PDFParse({ data: buffer });
     const parsed = await parser.getText();
     const text = (parsed.text || '').trim();
     if (!text) {
@@ -331,7 +332,7 @@ app.post('/api/documents/pdf', async (req, res) => {
       error: err instanceof Error ? `Failed to parse PDF: ${err.message}` : 'Failed to parse PDF',
     });
   } finally {
-    await parser.destroy().catch(() => {});
+    await parser?.destroy().catch(() => {});
   }
 });
 
@@ -879,7 +880,7 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-if (fs.existsSync(DIST_DIR)) {
+if (!process.env.VERCEL && fs.existsSync(DIST_DIR)) {
   app.use(
     express.static(DIST_DIR, {
       setHeaders: (res, filePath) => {
