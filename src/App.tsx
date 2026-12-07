@@ -1,0 +1,1167 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react';
+import {
+  ArrowUp,
+  BookOpen,
+  Check,
+  ChevronDown,
+  CircleUserRound,
+  Code2,
+  Copy,
+  Cpu,
+  FileText,
+  FileUp,
+  Image as ImageIcon,
+  Layers,
+  Lock,
+  LogOut,
+  Mail,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Monitor,
+  Moon,
+  Palette,
+  Paperclip,
+  Plus,
+  Rocket,
+  Sun,
+  Trash2,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from 'lucide-react';
+import { apiRequest, getOwnerToken, setOwnerToken } from './api';
+import { AgentRoomView } from './components/AgentRoomView';
+import { EmailView } from './components/EmailView';
+import { FilesRagView } from './components/FilesRagView';
+import { MarkdownText } from './components/MarkdownText';
+import { ModelsView } from './components/ModelsView';
+import { WorkflowsView } from './components/WorkflowsView';
+import type {
+  AgentRoomMessage,
+  BootstrapResponse,
+  ChatImage,
+  ChatMessage,
+  ChatSession,
+  EmailLog,
+  KnowledgeDocument,
+  Persona,
+  PersonalWorkflow,
+  PublicEmailConfig,
+  PublicLlmProvider,
+  RoomInvite,
+} from './types';
+
+type ViewId = 'chat' | 'agents' | 'email' | 'files' | 'workflows' | 'models';
+type ThemeMode = 'dark' | 'light';
+
+// Minimal Web SpeechRecognition type for voice input without extra dependencies
+interface BrowserSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onend: (() => void) | null;
+  onerror: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+const QUICK_ACTIONS = [
+  { icon: Code2, label: 'Generate Code', prompt: 'Write a clean TypeScript React component with Tailwind CSS for a modern pricing table.' },
+  { icon: Rocket, label: 'Launch App', prompt: 'Give me a step-by-step architecture and launch checklist for an AI SaaS MVP.' },
+  { icon: Layers, label: 'UI Components', prompt: 'Design a reusable modal and toast notification system in React + Tailwind.' },
+  { icon: Palette, label: 'Theme Ideas', prompt: 'Suggest 3 cohesive dark and light color palettes with hex codes for a developer tool.' },
+  { icon: CircleUserRound, label: 'User Dashboard', prompt: 'Outline the layout, metrics, and components for a modern analytics dashboard.' },
+  { icon: Monitor, label: 'Landing Page', prompt: 'Write high-converting hero copy and section layout for an AI developer workspace.' },
+  { icon: FileUp, label: 'Upload Docs', action: 'upload-doc' as const },
+  { icon: ImageIcon, label: 'Image Assets', action: 'upload-img' as const },
+];
+
+export function App() {
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem('aw_ai_theme');
+    return saved === 'light' ? 'light' : 'dark';
+  });
+  const [view, setView] = useState<ViewId>('chat');
+  const [loading, setLoading] = useState(true);
+  const [ownerAuthed, setOwnerAuthed] = useState(false);
+  const [ownerPass, setOwnerPass] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [workflows, setWorkflows] = useState<PersonalWorkflow[]>([]);
+  const [providers, setProviders] = useState<PublicLlmProvider[]>([]);
+  const [emailConfig, setEmailConfig] = useState<PublicEmailConfig>({
+    provider: 'resend',
+    fromEmail: 'Abdul Wasay AI <onboarding@resend.dev>',
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    smtpUser: '',
+    hasResendKey: false,
+    maskedResendKey: '',
+    hasSmtpPass: false,
+    hasCredentials: false,
+    ownerAlertEmail: 'itswasay125@gmail.com',
+    alertOnKeyError: true,
+  });
+  const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
+  const [agentRoom, setAgentRoom] = useState<AgentRoomMessage[]>([]);
+  const [invites, setInvites] = useState<RoomInvite[]>([]);
+
+  // Guest invite mode (?invite=<token>) — isolates guests strictly to the shared Agent Room
+  const inviteTokenFromUrl =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') : null;
+  const [guestNameDraft, setGuestNameDraft] = useState('');
+  const [guestJoinedName, setGuestJoinedName] = useState<string | null>(null);
+  const [guestInviteValid, setGuestInviteValid] = useState<boolean | null>(
+    inviteTokenFromUrl ? null : false,
+  );
+
+  const [selectedPersonaId, setSelectedPersonaId] = useState('persona-general');
+  const [selectedProviderId, setSelectedProviderId] = useState<string>('');
+  const [useRag, setUseRag] = useState(true);
+  const [input, setInput] = useState('');
+  const [attachedImages, setAttachedImages] = useState<ChatImage[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<Array<{ id: string; name: string; chunks: number }>>([]);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Voice input (STT) + Voice output (TTS) + copy/sources UI
+  const [listening, setListening] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [openSourcesId, setOpenSourcesId] = useState<string | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const isEmptyChat = !activeSession || activeSession.messages.length === 0;
+  const logoSrc = theme === 'dark' ? '/aw-ai-logo-dark.svg' : '/aw-ai-logo-light.svg';
+
+  const hasLiveProvider = providers.some(
+    (p) =>
+      p.enabled &&
+      (p.hasApiKey || p.baseUrl.includes('127.0.0.1') || p.baseUrl.includes('localhost')),
+  );
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('aw_ai_theme', theme);
+  }, [theme]);
+
+  const loadBootstrap = useCallback(async () => {
+    const res = await apiRequest<BootstrapResponse>('/api/bootstrap');
+    setSessions(res.sessions);
+    setDocuments(res.documents);
+    setPersonas(res.personas);
+    setWorkflows(res.workflows);
+    setProviders(res.providers);
+    if (res.emailConfig) setEmailConfig(res.emailConfig);
+    if (res.emailLogs) setEmailLogs(res.emailLogs);
+    if (res.agentRoom) setAgentRoom(res.agentRoom);
+    if (res.invites) setInvites(res.invites);
+  }, []);
+
+  useEffect(() => {
+    if (inviteTokenFromUrl) {
+      apiRequest<{ ok: boolean; agentRoom: AgentRoomMessage[] }>(
+        `/api/invites/verify/${encodeURIComponent(inviteTokenFromUrl)}`,
+      )
+        .then((res) => {
+          setGuestInviteValid(true);
+          setAgentRoom(res.agentRoom);
+        })
+        .catch(() => setGuestInviteValid(false))
+        .finally(() => setLoading(false));
+      return;
+    }
+
+    if (!getOwnerToken()) {
+      setOwnerAuthed(false);
+      setLoading(false);
+      return;
+    }
+
+    loadBootstrap()
+      .then(() => setOwnerAuthed(true))
+      .catch(() => {
+        setOwnerToken(null);
+        setOwnerAuthed(false);
+      })
+      .finally(() => setLoading(false));
+  }, [inviteTokenFromUrl, loadBootstrap]);
+
+  async function handleOwnerLogin(e: FormEvent) {
+    e.preventDefault();
+    if (!ownerPass.trim()) return;
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      const res = await apiRequest<{ token: string }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ password: ownerPass }),
+      });
+      setOwnerToken(res.token);
+      setOwnerPass('');
+      await loadBootstrap();
+      setOwnerAuthed(true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Sign-in failed');
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  function handleOwnerLogout() {
+    setOwnerToken(null);
+    setOwnerAuthed(false);
+    setActiveSessionId(null);
+    setView('chat');
+  }
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [activeSession?.messages.length, sending]);
+
+  const adjustHeight = useCallback((reset?: boolean) => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = '52px';
+    if (!reset) {
+      el.style.height = `${Math.max(52, Math.min(el.scrollHeight, 168))}px`;
+    }
+  }, []);
+
+  function toggleVoiceInput() {
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+
+    const w = window as unknown as {
+      SpeechRecognition?: new () => BrowserSpeechRecognition;
+      webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+    };
+    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setError('Voice input is supported in Chrome and Edge browsers.');
+      return;
+    }
+
+    setError(null);
+    const rec = new SpeechRec();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.onresult = (e) => {
+      const transcript = e.results[0]?.[0]?.transcript?.trim();
+      if (transcript) {
+        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        setTimeout(() => adjustHeight(), 0);
+      }
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  }
+
+  function toggleSpeak(msg: ChatMessage) {
+    if (!('speechSynthesis' in window)) return;
+    if (speakingMsgId === msg.id) {
+      window.speechSynthesis.cancel();
+      setSpeakingMsgId(null);
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const plain = msg.content.replace(/```[\s\S]*?```/g, ' Code block omitted. ').replace(/[*#`]/g, '');
+    const utter = new SpeechSynthesisUtterance(plain);
+    utter.onend = () => setSpeakingMsgId(null);
+    utter.onerror = () => setSpeakingMsgId(null);
+    setSpeakingMsgId(msg.id);
+    window.speechSynthesis.speak(utter);
+  }
+
+  async function handleAttachFiles(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    setError(null);
+
+    for (const file of files) {
+      if (file.type.startsWith('image/')) {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(String(r.result || ''));
+          r.onerror = () => reject(new Error('Failed to read image'));
+          r.readAsDataURL(file);
+        });
+        setAttachedImages((prev) => [...prev.slice(0, 3), { name: file.name, dataUrl }]);
+      } else if (file.name.toLowerCase().endsWith('.pdf')) {
+        setUploadingFile(true);
+        try {
+          const dataBase64 = await new Promise<string>((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result || ''));
+            r.onerror = () => reject(new Error('Failed to read PDF'));
+            r.readAsDataURL(file);
+          });
+          const res = await apiRequest<{ document: KnowledgeDocument }>('/api/documents/pdf', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: file.name.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' '),
+              filename: file.name,
+              tag: 'PDF',
+              dataBase64,
+            }),
+          });
+          setDocuments((prev) => [res.document, ...prev]);
+          setUseRag(true);
+          setAttachedFiles((prev) => [
+            ...prev,
+            { id: res.document.id, name: res.document.filename, chunks: res.document.chunkCount },
+          ]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'PDF upload failed');
+        } finally {
+          setUploadingFile(false);
+        }
+      } else {
+        setUploadingFile(true);
+        try {
+          const text = await file.text();
+          const res = await apiRequest<{ document: KnowledgeDocument }>('/api/documents', {
+            method: 'POST',
+            body: JSON.stringify({
+              title: file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '),
+              filename: file.name,
+              tag: 'Chat Upload',
+              content: text,
+            }),
+          });
+          setDocuments((prev) => [res.document, ...prev]);
+          setUseRag(true);
+          setAttachedFiles((prev) => [
+            ...prev,
+            { id: res.document.id, name: res.document.filename, chunks: res.document.chunkCount },
+          ]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'File upload failed');
+        } finally {
+          setUploadingFile(false);
+        }
+      }
+    }
+  }
+
+  async function sendMessage(text: string) {
+    const trimmed = text.trim();
+    if ((!trimmed && attachedImages.length === 0) || sending) return;
+    setError(null);
+    const imagesToSend = [...attachedImages];
+    setInput('');
+    setAttachedImages([]);
+    setAttachedFiles([]);
+    adjustHeight(true);
+    setSending(true);
+    setView('chat');
+
+    try {
+      const res = await apiRequest<{
+        session: ChatSession;
+        reply: ChatMessage;
+        providers: PublicLlmProvider[];
+      }>('/api/chat', {
+        method: 'POST',
+        body: JSON.stringify({
+          sessionId: activeSessionId,
+          message: trimmed,
+          images: imagesToSend,
+          personaId: selectedPersonaId,
+          useRag,
+          providerId: selectedProviderId || null,
+        }),
+      });
+
+      setSessions((prev) => {
+        const exists = prev.some((s) => s.id === res.session.id);
+        return exists
+          ? prev.map((s) => (s.id === res.session.id ? res.session : s))
+          : [res.session, ...prev];
+      });
+      setActiveSessionId(res.session.id);
+      setProviders(res.providers);
+    } catch (err) {
+      setInput(trimmed);
+      setAttachedImages(imagesToSend);
+      setError(err instanceof Error ? err.message : 'Message failed');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function deleteSession(id: string) {
+    try {
+      await apiRequest(`/api/sessions/${id}`, { method: 'DELETE' });
+      setSessions((prev) => prev.filter((s) => s.id !== id));
+      if (activeSessionId === id) setActiveSessionId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed');
+    }
+  }
+
+  function handleFormSubmit(e: FormEvent) {
+    e.preventDefault();
+    void sendMessage(input);
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendMessage(input);
+    }
+  }
+
+  // Shared modern frosted composer (used both centered in Ruixen Moon hero and docked at bottom)
+  const composerBox = (
+    <form onSubmit={handleFormSubmit} className="w-full max-w-[820px] mx-auto">
+      <div
+        className="relative rounded-2xl border border-[var(--border-strong)] backdrop-blur-xl shadow-[0_6px_24px_rgba(0,0,0,0.08)] transition-colors focus-within:border-[var(--muted)]"
+        style={{ backgroundColor: 'var(--glass)' }}
+      >
+        {/* Attached Image Thumbnails & Indexed File Chips (Claude / ChatGPT style) */}
+        {attachedImages.length > 0 || attachedFiles.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-2 px-4 pt-3.5">
+            {attachedImages.map((img, idx) => (
+              <div key={`${img.name}-${idx}`} className="relative group">
+                <img
+                  src={img.dataUrl}
+                  alt={img.name}
+                  className="h-14 w-14 object-cover rounded-xl border border-[var(--border-strong)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setAttachedImages((prev) => prev.filter((_, i) => i !== idx))}
+                  className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-black text-white flex items-center justify-center cursor-pointer"
+                  aria-label="Remove image"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+            {attachedFiles.map((f) => (
+              <div
+                key={f.id}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] text-[var(--text)]"
+              >
+                <FileText className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+                <span className="max-w-[200px] truncate font-medium">{f.name}</span>
+                <span className="text-[12px] font-mono text-[var(--muted)]">RAG ready</span>
+                <button
+                  type="button"
+                  onClick={() => setAttachedFiles((prev) => prev.filter((item) => item.id !== f.id))}
+                  className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                  aria-label="Dismiss file chip"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        <textarea
+          ref={textareaRef}
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            adjustHeight();
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            listening
+              ? 'Listening... speak now'
+              : 'Type your request, attach a PDF/image, or use voice...'
+          }
+          className="w-full px-5 pt-4 pb-2 resize-none border-none bg-transparent text-[var(--text)] text-[16px] placeholder:text-[var(--muted)] focus:outline-none min-h-[52px] leading-relaxed"
+          style={{ overflowY: 'auto' }}
+        />
+
+        {/* Bottom Controls Bar — ChatGPT / Claude / DeepSeek / Gemini Style */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 pb-3 pt-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploadingFile}
+              title="Attach PDF, Image, or Code/Text file"
+              className="h-9 px-2.5 rounded-xl text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] flex items-center gap-1.5 text-[14px] transition-colors cursor-pointer"
+            >
+              <Paperclip className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span className="hidden sm:inline">{uploadingFile ? 'Uploading...' : 'Attach'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleVoiceInput}
+              title={listening ? 'Stop voice input' : 'Voice input (Mic)'}
+              className={`h-9 w-9 rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+                listening
+                  ? 'bg-red-500/20 text-red-400 border border-red-500/40'
+                  : 'text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)]'
+              }`}
+            >
+              {listening ? <MicOff className="w-[18px] h-[18px]" /> : <Mic className="w-[18px] h-[18px]" />}
+            </button>
+
+            <select
+              aria-label="LLM Model"
+              value={selectedProviderId}
+              onChange={(e) => setSelectedProviderId(e.target.value)}
+              className="h-9 px-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] focus:outline-none cursor-pointer max-w-[190px]"
+            >
+              <option value="">Auto Failover</option>
+              {providers.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="AI Mode"
+              value={selectedPersonaId}
+              onChange={(e) => setSelectedPersonaId(e.target.value)}
+              className="h-9 px-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--muted)] hover:text-[var(--text)] focus:outline-none cursor-pointer max-w-[170px]"
+            >
+              {personas.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setUseRag((prev) => !prev)}
+              className={`h-9 px-3 rounded-xl border text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                useRag
+                  ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)]'
+                  : 'bg-transparent border-[var(--border)] text-[var(--muted)]'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
+              <span>RAG {useRag ? `(${documents.length})` : 'Off'}</span>
+            </button>
+          </div>
+
+          <button
+            type="submit"
+            disabled={sending || (!input.trim() && attachedImages.length === 0)}
+            aria-label="Send"
+            className="h-10 w-10 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-35 hover:opacity-90 flex items-center justify-center shrink-0 transition-opacity cursor-pointer"
+          >
+            <ArrowUp className="w-5 h-5" strokeWidth={2} />
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center text-[16px] text-[var(--muted)]">
+        Loading Abdul Wasay AI...
+      </div>
+    );
+  }
+
+  // Guest Invite Flow: isolated strictly to the shared Agent Room
+  if (inviteTokenFromUrl) {
+    if (!guestInviteValid) {
+      return (
+        <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6">
+          <div className="max-w-[420px] w-full bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-8 text-center space-y-3">
+            <img src={logoSrc} alt="AW AI" className="h-14 mx-auto rounded-xl border border-[var(--border)]" />
+            <h1 className="text-[22px] font-semibold">Invite link expired or invalid</h1>
+            <p className="text-[15px] text-[var(--muted)]">Ask Abdul Wasay for a fresh invite link.</p>
+          </div>
+        </div>
+      );
+    }
+
+    if (!guestJoinedName) {
+      return (
+        <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] flex items-center justify-center p-6">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (guestNameDraft.trim()) setGuestJoinedName(guestNameDraft.trim());
+            }}
+            className="max-w-[420px] w-full bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-8 space-y-5"
+          >
+            <img src={logoSrc} alt="AW AI" className="h-14 rounded-xl border border-[var(--border)]" />
+            <div>
+              <h1 className="text-[24px] font-semibold">Join Abdul Wasay’s AI Agent Room</h1>
+              <p className="text-[15px] text-[var(--muted)] mt-1">
+                Enter your name to collaborate live with Abdul Wasay and his AI agents.
+              </p>
+            </div>
+            <input
+              type="text"
+              required
+              value={guestNameDraft}
+              onChange={(e) => setGuestNameDraft(e.target.value)}
+              placeholder="Your name"
+              className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <button
+              type="submit"
+              disabled={!guestNameDraft.trim()}
+              className="w-full h-12 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[16px] font-semibold hover:opacity-90 cursor-pointer disabled:opacity-40"
+            >
+              Join Agent Room
+            </button>
+          </form>
+        </div>
+      );
+    }
+
+    return (
+      <div className="h-screen bg-[var(--bg)] text-[var(--text)] flex flex-col">
+        <AgentRoomView
+          messages={agentRoom}
+          docCount={documents.length}
+          guestMode={{ token: inviteTokenFromUrl, name: guestJoinedName }}
+          onMessagesChange={setAgentRoom}
+        />
+      </div>
+    );
+  }
+
+  // Owner Sign-In Gate (keeps API keys, private chats, and email locked on Vercel)
+  if (!ownerAuthed) {
+    return (
+      <div className="min-h-screen moon-hero-bg text-[var(--text)] flex items-center justify-center p-6">
+        <form
+          onSubmit={handleOwnerLogin}
+          className="max-w-[420px] w-full rounded-2xl border border-[var(--border-strong)] backdrop-blur-xl p-8 space-y-6 shadow-[0_12px_40px_rgba(0,0,0,0.22)]"
+          style={{ backgroundColor: 'var(--glass)' }}
+        >
+          <div className="flex items-center justify-between">
+            <img src={logoSrc} alt="AW AI" className="h-14 rounded-xl border border-[var(--border)]" />
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              className="h-10 w-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center cursor-pointer"
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
+            </button>
+          </div>
+          <div>
+            <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Owner Sign In</h1>
+            <p className="text-[15px] text-[var(--muted)] mt-1">
+              Enter your owner password to unlock Abdul Wasay AI, your API keys, and email controls.
+            </p>
+          </div>
+          <div className="space-y-3">
+            <input
+              type="password"
+              required
+              autoFocus
+              value={ownerPass}
+              onChange={(e) => setOwnerPass(e.target.value)}
+              placeholder="Owner password"
+              className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            {authError ? (
+              <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-3.5 py-2">
+                {authError}
+              </div>
+            ) : null}
+          </div>
+          <button
+            type="submit"
+            disabled={signingIn || !ownerPass.trim()}
+            className="w-full h-12 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[16px] font-semibold hover:opacity-90 disabled:opacity-40 flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Lock className="w-4 h-4" />
+            <span>{signingIn ? 'Unlocking...' : 'Unlock Workspace'}</span>
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="h-screen bg-[var(--bg)] text-[var(--text)] flex overflow-hidden">
+      {/* Hidden global file/image pickers */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept=".pdf,image/*,.txt,.md,.ts,.tsx,.js,.jsx,.py,.json,.csv,.html,.css"
+        onChange={(e) => void handleAttachFiles(e)}
+        className="hidden"
+      />
+      <input
+        ref={imageInputRef}
+        type="file"
+        multiple
+        accept="image/*"
+        onChange={(e) => void handleAttachFiles(e)}
+        className="hidden"
+      />
+
+      {/* Sidebar */}
+      <aside className="w-[272px] shrink-0 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col">
+        <div className="p-4 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSessionId(null);
+              setView('chat');
+            }}
+            className="flex items-center gap-2.5 min-w-0 cursor-pointer text-left"
+          >
+            <img
+              src={logoSrc}
+              alt="AW AI Logo"
+              className="h-11 w-auto rounded-lg border border-[var(--border)] shrink-0"
+            />
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+              className="h-10 w-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text)] flex items-center justify-center hover:opacity-90 cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
+            </button>
+            <button
+              type="button"
+              onClick={handleOwnerLogout}
+              title="Lock workspace (Sign out)"
+              className="h-10 w-10 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)] hover:text-red-400 flex items-center justify-center cursor-pointer"
+            >
+              <LogOut className="w-[17px] h-[17px]" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSessionId(null);
+              setView('chat');
+            }}
+            className="w-full h-11 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[15px] font-semibold hover:opacity-90 flex items-center justify-center gap-2 transition-opacity cursor-pointer"
+          >
+            <Plus className="w-[18px] h-[18px]" strokeWidth={2} />
+            <span>New chat</span>
+          </button>
+        </div>
+
+        {/* Chat History */}
+        <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1">
+          <div className="px-3 py-1.5 text-[13px] font-medium text-[var(--muted)]">Recent chats</div>
+          {sessions.length === 0 ? (
+            <div className="px-3 py-3 text-[14px] text-[var(--muted)] opacity-70">No chats yet</div>
+          ) : (
+            sessions.map((s) => {
+              const selected = view === 'chat' && s.id === activeSessionId;
+              return (
+                <div
+                  key={s.id}
+                  onClick={() => {
+                    setActiveSessionId(s.id);
+                    setSelectedPersonaId(s.personaId);
+                    setUseRag(s.useRag);
+                    setView('chat');
+                  }}
+                  className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[15px] transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-[var(--surface-2)] text-[var(--text)] font-medium border border-[var(--border-strong)]'
+                      : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)] border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <MessageSquare className="w-4 h-4 shrink-0 opacity-70" strokeWidth={1.75} />
+                    <span className="truncate">{s.title}</span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Delete chat"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void deleteSession(s.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Workspace Navigation */}
+        <div className="p-3 border-t border-[var(--border)] space-y-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setView('agents')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'agents'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Users className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>Agent Room</span>
+            </span>
+            <span className="text-[13px] font-mono tabular-nums">3</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('email')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'email'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Mail className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>AI Email</span>
+            </span>
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                emailConfig.hasCredentials ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('files')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'files'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <FileText className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>My Files (PDF / RAG)</span>
+            </span>
+            <span className="text-[13px] font-mono tabular-nums">{documents.length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('workflows')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'workflows'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Zap className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>Automations</span>
+            </span>
+            <span className="text-[13px] font-mono tabular-nums">{workflows.length}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setView('models')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'models'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Cpu className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>Models & API Keys</span>
+            </span>
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                hasLiveProvider ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Stage */}
+      <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {view === 'agents' ? (
+          <AgentRoomView
+            messages={agentRoom}
+            docCount={documents.length}
+            invites={invites}
+            onMessagesChange={setAgentRoom}
+            onInvitesChange={setInvites}
+          />
+        ) : null}
+
+        {view === 'email' ? (
+          <div className="flex-1 overflow-y-auto">
+            <EmailView
+              config={emailConfig}
+              logs={emailLogs}
+              onConfigChange={setEmailConfig}
+              onLogsChange={setEmailLogs}
+            />
+          </div>
+        ) : null}
+
+        {view === 'files' ? (
+          <div className="flex-1 overflow-y-auto">
+            <FilesRagView documents={documents} onDocumentsChange={setDocuments} />
+          </div>
+        ) : null}
+
+        {view === 'workflows' ? (
+          <div className="flex-1 overflow-y-auto">
+            <WorkflowsView workflows={workflows} onWorkflowsChange={setWorkflows} />
+          </div>
+        ) : null}
+
+        {view === 'models' ? (
+          <div className="flex-1 overflow-y-auto">
+            <ModelsView providers={providers} onProvidersChange={setProviders} />
+          </div>
+        ) : null}
+
+        {view === 'chat' ? (
+          isEmptyChat ? (
+            /* Ruixen Moon Centered Hero Empty State */
+            <div className="flex-1 moon-hero-bg flex flex-col items-center justify-center px-6 py-10 overflow-y-auto">
+              <div className="w-full max-w-[820px] flex flex-col items-center">
+                <img
+                  src={logoSrc}
+                  alt="AW AI"
+                  className="h-20 w-auto rounded-2xl border border-[var(--border-strong)] shadow-lg mb-5"
+                />
+                <h1 className="text-[38px] sm:text-[42px] font-semibold text-[var(--text)] tracking-[-0.03em] text-center">
+                  Abdul Wasay AI
+                </h1>
+                <p className="mt-2 text-[17px] text-[var(--muted)] text-center mb-8">
+                  Build something amazing — ask anything, drop a PDF/image, or speak below.
+                </p>
+
+                {error ? (
+                  <div className="w-full mb-4 text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">
+                    {error}
+                  </div>
+                ) : null}
+
+                {composerBox}
+
+                {/* Ruixen Moon Quick Action Pills */}
+                <div className="flex items-center justify-center flex-wrap gap-2.5 mt-7">
+                  {QUICK_ACTIONS.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.label}
+                        type="button"
+                        onClick={() => {
+                          if (item.action === 'upload-doc') {
+                            fileInputRef.current?.click();
+                          } else if (item.action === 'upload-img') {
+                            imageInputRef.current?.click();
+                          } else if (item.prompt) {
+                            void sendMessage(item.prompt);
+                          }
+                        }}
+                        className="flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--border-strong)] bg-[var(--glass)] backdrop-blur-md text-[14px] font-medium text-[var(--muted)] hover:text-[var(--text)] hover:border-[var(--accent)] transition-colors cursor-pointer"
+                      >
+                        <Icon className="w-4 h-4" strokeWidth={1.75} />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* Active Conversation Thread */
+            <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)]">
+              <div className="flex-1 overflow-y-auto px-6 py-8">
+                <div className="max-w-[820px] mx-auto space-y-7">
+                  {activeSession.messages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                    >
+                      {msg.role === 'user' ? (
+                        <div className="max-w-[84%] space-y-2.5 flex flex-col items-end">
+                          {msg.images && msg.images.length > 0 ? (
+                            <div className="flex flex-wrap gap-2 justify-end">
+                              {msg.images.map((img, i) => (
+                                <img
+                                  key={`${img.name}-${i}`}
+                                  src={img.dataUrl}
+                                  alt={img.name}
+                                  className="max-h-56 rounded-2xl border border-[var(--border-strong)]"
+                                />
+                              ))}
+                            </div>
+                          ) : null}
+                          <div className="rounded-2xl px-5 py-3.5 bg-[var(--accent)] text-[var(--accent-ink)] text-[16px] leading-[1.6] whitespace-pre-wrap font-medium">
+                            {msg.content}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="w-full space-y-3">
+                          <div className="px-1 py-1">
+                            <MarkdownText content={msg.content} />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[var(--border)]">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(msg.content).then(() => {
+                                    setCopiedMsgId(msg.id);
+                                    setTimeout(() => setCopiedMsgId(null), 1600);
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[13px] text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors cursor-pointer"
+                              >
+                                {copiedMsgId === msg.id ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy</span>
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => toggleSpeak(msg)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[13px] text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors cursor-pointer"
+                              >
+                                {speakingMsgId === msg.id ? (
+                                  <>
+                                    <VolumeX className="w-3.5 h-3.5" />
+                                    <span>Stop</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3.5 h-3.5" />
+                                    <span>Listen</span>
+                                  </>
+                                )}
+                              </button>
+
+                              {msg.citations && msg.citations.length > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenSourcesId((prev) => (prev === msg.id ? null : msg.id))
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[13px] text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] transition-colors cursor-pointer"
+                                >
+                                  <BookOpen className="w-3.5 h-3.5" />
+                                  <span>Sources ({msg.citations.length})</span>
+                                  <ChevronDown
+                                    className={`w-3.5 h-3.5 transition-transform ${
+                                      openSourcesId === msg.id ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {msg.citations &&
+                          msg.citations.length > 0 &&
+                          openSourcesId === msg.id ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                              {msg.citations.map((hit, i) => (
+                                <div
+                                  key={hit.chunkId}
+                                  className="p-3.5 rounded-xl bg-[var(--surface)] border border-[var(--border)]"
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[14px]">
+                                    <span className="font-semibold text-[var(--text)] truncate">
+                                      [{i + 1}] {hit.documentTitle}
+                                    </span>
+                                    <span className="font-mono text-[13px] text-[var(--muted)] shrink-0 tabular-nums">
+                                      {Math.round(hit.score * 100)}%
+                                    </span>
+                                  </div>
+                                  <p className="text-[13.5px] text-[var(--muted)] mt-1 line-clamp-2 leading-relaxed">
+                                    {hit.snippet}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {sending ? (
+                    <div className="text-[15px] font-mono text-[var(--muted)]">Thinking...</div>
+                  ) : null}
+
+                  {error ? (
+                    <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">
+                      {error}
+                    </div>
+                  ) : null}
+
+                  <div ref={bottomRef} />
+                </div>
+              </div>
+
+              <div className="px-6 py-4 border-t border-[var(--border)] bg-[var(--bg)] shrink-0">
+                {composerBox}
+              </div>
+            </div>
+          )
+        ) : null}
+      </main>
+    </div>
+  );
+}

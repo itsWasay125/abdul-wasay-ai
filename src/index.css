@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f1110;
+  --surface: #181a19;
+  --surface-2: #212422;
+  --glass: rgba(24, 26, 25, 0.72);
+  --border: rgba(246, 245, 241, 0.1);
+  --border-strong: rgba(221, 226, 215, 0.22);
+  --text: #f6f5f1;
+  --muted: #a6aba3;
+  --accent: #dde2d7;
+  --accent-ink: #181a19;
+  --accent-soft: rgba(221, 226, 215, 0.14);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f5f1;
+  --surface: #ffffff;
+  --surface-2: #eeede7;
+  --glass: rgba(255, 255, 255, 0.85);
+  --border: rgba(24, 26, 25, 0.1);
+  --border-strong: rgba(24, 26, 25, 0.2);
+  --text: #181a19;
+  --muted: #5c615b;
+  --accent: #181a19;
+  --accent-ink: #f6f5f1;
+  --accent-soft: #dde2d7;
+}
+
+@layer base {
+  html {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 16px;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--text);
+    font-size: 16px;
+    line-height: 1.6;
+  }
+}
+
+/* Ruixen Moon subtle eclipse horizon backdrop in dark mode */
+[data-theme="dark"] .moon-hero-bg {
+  background-color: #0b0d0c;
+  background-image:
+    radial-gradient(60% 48% at 50% 62%, rgba(221, 226, 215, 0.18) 0%, rgba(120, 145, 132, 0.08) 38%, rgba(11, 13, 12, 0) 75%),
+    radial-gradient(90% 55% at 50% 100%, rgba(221, 226, 215, 0.12) 0%, rgba(11, 13, 12, 0) 68%);
+}
+
+[data-theme="light"] .moon-hero-bg {
+  background-color: #f6f5f1;
+  background-image:
+    radial-gradient(60% 45% at 50% 60%, rgba(221, 226, 215, 0.65) 0%, rgba(246, 245, 241, 0) 75%);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}

@@ -1,0 +1,261 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildDocumentChunks } from './rag.js';
+import type { AppState, KnowledgeDocument } from './types.js';
+
+function createInitialState(): AppState {
+  const now = new Date().toISOString();
+
+  const starterDocContent = [
+    '# Abdul Wasay AI — Personal RAG & LLM Guide',
+    '',
+    '## How this workspace works',
+    'This is your own private ChatGPT / Claude / Antigravity-style AI workspace built for learning and daily engineering work.',
+    'You own the backend, the RAG retrieval pipeline, the prompts, and the model routing with zero subscription fees.',
+    '',
+    '## Free LLM API Providers ($0 Permanent Free Tiers)',
+    '1. Groq Free Tier: Create a free API key at https://console.groq.com/keys — super fast Llama 3.3 70B responses.',
+    '2. Google Gemini Free: Create a free API key at https://aistudio.google.com/apikey — Gemini 2.0 Flash with generous free quota.',
+    '3. OpenRouter Free: Create a free API key at https://openrouter.ai/keys — access free open-source models.',
+    '4. Local Ollama: Install Ollama locally and run `ollama run llama3.2` for 100% offline private AI.',
+    '',
+    '## Using Personal RAG',
+    'Upload your own notes, code files (.ts, .tsx, .js, .py), documentation (.md, .txt), or JSON data in the My Files (RAG) tab.',
+    'Keep the RAG toggle enabled in chat so your assistant cites your exact files when answering.',
+  ].join('\n');
+
+  const starterDoc: KnowledgeDocument = {
+    id: 'doc-starter-guide',
+    title: 'Personal AI & Free LLM Setup Guide',
+    filename: 'setup-guide.md',
+    tag: 'Guide',
+    content: starterDocContent,
+    chunkCount: 0,
+    sizeBytes: Buffer.byteLength(starterDocContent, 'utf8'),
+    createdAt: now,
+  };
+
+  const chunks = buildDocumentChunks(starterDoc.id, starterDoc.title, starterDoc.content);
+  starterDoc.chunkCount = chunks.length;
+
+  return {
+    documents: [starterDoc],
+    chunks,
+    personas: [
+      {
+        id: 'persona-general',
+        name: 'General Assistant',
+        description: 'Balanced ChatGPT / Claude-style assistant for everyday questions, writing, and brainstorming',
+        systemPrompt:
+          'You are Abdul Wasay AI, a sharp, helpful personal AI assistant (like Claude and ChatGPT). Give clear, direct, well-structured answers using Markdown when helpful.',
+        builtIn: true,
+      },
+      {
+        id: 'persona-coder',
+        name: 'Senior Full-Stack Coder',
+        description: 'Writes clean React, Next.js, TypeScript, Node.js, and Python code with explanations',
+        systemPrompt:
+          'You are a senior full-stack software engineer helping Abdul Wasay build and debug production apps. Write clean, minimal, working code in fenced code blocks with clear explanations.',
+        builtIn: true,
+      },
+      {
+        id: 'persona-rag-tutor',
+        name: 'RAG Study & Docs Tutor',
+        description: 'Answers strictly from your uploaded notes, PDFs, and code files with inline citations',
+        systemPrompt:
+          'You are a personal study and documentation tutor. Answer strictly using the retrieved personal documents provided in context, citing [1], [2] inline. If a detail is not in the uploaded files, say so clearly.',
+        builtIn: true,
+      },
+      {
+        id: 'persona-architect',
+        name: 'Automation & AI Architect',
+        description: 'Designs RAG pipelines, AI agents, n8n/webhook automations, and system architectures',
+        systemPrompt:
+          'You are an AI systems and automation architect. Help design practical RAG architectures, LLM failover gateways, agent workflows, and real-world automations.',
+        builtIn: true,
+      },
+    ],
+    workflows: [
+      {
+        id: 'wf-code-review',
+        name: 'Code Review & Refactor',
+        description: 'Paste any code snippet to find bugs, security holes, and a cleaner refactored version',
+        promptTemplate:
+          'Review the following code for bugs, edge cases, and performance issues, then provide a cleaner refactored version:\n\n{{input}}',
+        useRag: false,
+        webhookUrl: '',
+        runCount: 0,
+        createdAt: now,
+      },
+      {
+        id: 'wf-rag-summary',
+        name: 'Summarize & Action Plan',
+        description: 'Turns long notes, articles, or docs into a concise summary with numbered next steps',
+        promptTemplate:
+          'Summarize the following topic or notes into key takeaways and a concrete step-by-step action plan:\n\n{{input}}',
+        useRag: true,
+        webhookUrl: '',
+        runCount: 0,
+        createdAt: now,
+      },
+      {
+        id: 'wf-learning-roadmap',
+        name: '7-Day Learning Roadmap',
+        description: 'Generates a practical hands-on 7-day plan to master any tech stack or AI topic',
+        promptTemplate:
+          'Create a practical, project-based 7-day learning roadmap with daily mini-projects for:\n\n{{input}}',
+        useRag: false,
+        webhookUrl: '',
+        runCount: 0,
+        createdAt: now,
+      },
+      {
+        id: 'wf-pitch-writer',
+        name: 'Project Demo & Pitch Script',
+        description: 'Turns your project idea or feature list into a crisp demo script or portfolio write-up',
+        promptTemplate:
+          'Write a confident, clear 2-minute demo pitch and technical overview for this project:\n\n{{input}}',
+        useRag: true,
+        webhookUrl: '',
+        runCount: 0,
+        createdAt: now,
+      },
+    ],
+    providers: [
+      {
+        id: 'prov-groq',
+        name: 'Groq Free Tier',
+        baseUrl: 'https://api.groq.com/openai/v1/chat/completions',
+        model: 'openai/gpt-oss-20b',
+        apiKey: '',
+        enabled: true,
+        priority: 1,
+        signupUrl: 'https://console.groq.com/keys',
+        lastStatus: 'untested',
+        lastLatencyMs: null,
+        lastError: null,
+      },
+      {
+        id: 'prov-gemini',
+        name: 'Google Gemini Free',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+        model: 'gemini-3.8-flash',
+        apiKey: '',
+        enabled: true,
+        priority: 2,
+        signupUrl: 'https://aistudio.google.com/apikey',
+        lastStatus: 'untested',
+        lastLatencyMs: null,
+        lastError: null,
+      },
+      {
+        id: 'prov-openrouter',
+        name: 'OpenRouter Free',
+        baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
+        model: 'openrouter/free',
+        apiKey: '',
+        enabled: true,
+        priority: 3,
+        signupUrl: 'https://openrouter.ai/keys',
+        lastStatus: 'untested',
+        lastLatencyMs: null,
+        lastError: null,
+      },
+      {
+        id: 'prov-ollama',
+        name: 'Local Ollama',
+        baseUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+        model: 'llama3.2',
+        apiKey: '',
+        enabled: false,
+        priority: 4,
+        signupUrl: 'https://ollama.com/download',
+        lastStatus: 'untested',
+        lastLatencyMs: null,
+        lastError: null,
+      },
+    ],
+    sessions: [],
+    emailConfig: {
+      provider: 'resend',
+      fromEmail: 'Abdul Wasay AI <onboarding@resend.dev>',
+      resendApiKey: '',
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 465,
+      smtpUser: '',
+      smtpPass: '',
+      ownerAlertEmail: 'itswasay125@gmail.com',
+      alertOnKeyError: true,
+    },
+    emailLogs: [],
+    agentRoom: [],
+    invites: [],
+  };
+}
+
+export class Store {
+  public state: AppState;
+  private filePath: string;
+
+  constructor(dataDir: string) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.filePath = path.join(dataDir, 'store.json');
+    if (fs.existsSync(this.filePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<AppState>;
+        const defaults = createInitialState();
+        this.state = {
+          ...defaults,
+          ...parsed,
+          emailConfig: { ...defaults.emailConfig, ...(parsed.emailConfig ?? {}) },
+          emailLogs: Array.isArray(parsed.emailLogs) ? parsed.emailLogs : [],
+          agentRoom: Array.isArray(parsed.agentRoom) ? parsed.agentRoom : [],
+          invites: Array.isArray(parsed.invites) ? parsed.invites : [],
+        };
+      } catch {
+        this.state = createInitialState();
+        this.save();
+      }
+    } else {
+      this.state = createInitialState();
+      this.save();
+    }
+
+    // Hydrate provider & email secrets from Vercel / process environment variables when present
+    this.hydrateFromEnv();
+  }
+
+  private hydrateFromEnv(): void {
+    const envKeys: Record<string, string | undefined> = {
+      'prov-groq': process.env.GROQ_API_KEY,
+      'prov-gemini': process.env.GEMINI_API_KEY,
+      'prov-openrouter': process.env.OPENROUTER_API_KEY,
+      'prov-nvidia-glm': process.env.NVIDIA_API_KEY,
+    };
+    for (const p of this.state.providers) {
+      const k = envKeys[p.id];
+      if (k && !p.apiKey) p.apiKey = k.trim();
+      if (p.baseUrl.includes('api.openai.com') && process.env.OPENAI_API_KEY && !p.apiKey) {
+        p.apiKey = process.env.OPENAI_API_KEY.trim();
+      }
+    }
+
+    const ec = this.state.emailConfig;
+    if (process.env.EMAIL_PROVIDER === 'smtp' || process.env.EMAIL_PROVIDER === 'resend') {
+      ec.provider = process.env.EMAIL_PROVIDER;
+    }
+    if (process.env.EMAIL_FROM) ec.fromEmail = process.env.EMAIL_FROM.trim();
+    if (process.env.RESEND_API_KEY && !ec.resendApiKey) ec.resendApiKey = process.env.RESEND_API_KEY.trim();
+    if (process.env.SMTP_HOST) ec.smtpHost = process.env.SMTP_HOST.trim();
+    if (process.env.SMTP_PORT) ec.smtpPort = Number(process.env.SMTP_PORT) || ec.smtpPort;
+    if (process.env.SMTP_USER && !ec.smtpUser) ec.smtpUser = process.env.SMTP_USER.trim();
+    if (process.env.SMTP_PASS && !ec.smtpPass) ec.smtpPass = process.env.SMTP_PASS.trim();
+    if (process.env.OWNER_ALERT_EMAIL) ec.ownerAlertEmail = process.env.OWNER_ALERT_EMAIL.trim();
+  }
+
+  save(): void {
+    const tmp = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+    fs.renameSync(tmp, this.filePath);
+  }
+}

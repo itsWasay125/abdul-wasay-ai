@@ -1,0 +1,905 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from 'cors';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { PDFParse } from 'pdf-parse';
+import {
+  createOwnerToken,
+  extractBearerToken,
+  isValidOwnerToken,
+  requireOwner,
+  verifyOwnerPassword,
+} from './auth.js';
+import { isValidEmail, sendEmailMessage, toPublicEmailConfig } from './email.js';
+import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
+import { buildDocumentChunks, retrieveChunks } from './rag.js';
+import { Store } from './store.js';
+import type { AgentRoomMessage, ChatImage, ChatMessage, ChatSession, EmailLog, KnowledgeDocument, LlmProvider, Persona, PersonalWorkflow, RoomInvite } from './types.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = process.env.VERCEL ? '/tmp/abdul-wasay-ai-data' : path.join(ROOT_DIR, 'data');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+
+const store = new Store(DATA_DIR);
+const app = express();
+
+// 30-minute per-provider cooldown so owner inbox never gets spammed on repeated retries
+const alertCooldown = new Map<string, number>();
+
+function isKeyOrQuotaError(message: string): boolean {
+  return /\b(401|402|403|429)\b|api.?key|expired|unauthoriz|invalid_api_key|quota|rate.?limit|insufficient|credit|billing|revoked/i.test(
+    message,
+  );
+}
+
+function notifyOwnerOnKeyError(source: string, event: ProviderErrorEvent): void {
+  const cfg = store.state.emailConfig;
+  if (!cfg.alertOnKeyError || !isValidEmail(cfg.ownerAlertEmail)) return;
+  if (!isKeyOrQuotaError(event.error)) return;
+
+  const now = Date.now();
+  const lastSent = alertCooldown.get(event.providerId) ?? 0;
+  if (now - lastSent < 30 * 60 * 1000) return;
+  alertCooldown.set(event.providerId, now);
+
+  const subject = `[KEY ALERT] ${event.providerName} API key failed or expired`;
+  const body = [
+    'Hi Abdul Wasay,',
+    '',
+    'One of your AI providers failed during a live request in Abdul Wasay AI:',
+    '',
+    `Provider: ${event.providerName}`,
+    `Model: ${event.model}`,
+    `Triggered in: ${source}`,
+    `Time: ${new Date().toLocaleString()}`,
+    `Error: ${event.error}`,
+    '',
+    'Open Models & API Keys in Abdul Wasay AI to update or rotate this key. Failover automatically routed to your next enabled provider.',
+  ].join('\n');
+
+  void sendEmailMessage(cfg, { to: cfg.ownerAlertEmail, subject, body }).then((res) => {
+    const log: EmailLog = {
+      id: `alert_${crypto.randomBytes(5).toString('hex')}`,
+      to: cfg.ownerAlertEmail,
+      subject,
+      body,
+      provider: cfg.provider,
+      status: res.ok ? 'sent' : 'failed',
+      detail: res.ok ? `Auto alert delivered (${res.id})` : res.error || 'Auto alert failed',
+      createdAt: new Date().toISOString(),
+    };
+    store.state.emailLogs.unshift(log);
+    store.state.emailLogs = store.state.emailLogs.slice(0, 50);
+    store.save();
+  });
+}
+
+app.use(cors());
+app.use(express.json({ limit: '20mb' }));
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      host === '169.254.169.254' ||
+      host === '169.254.170.2' ||
+      host === 'metadata.google.internal' ||
+      host === 'fd00:ec2::254'
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, app: 'Abdul Wasay AI' });
+});
+
+// --- Owner Authentication (protects API keys, private chats, email & invites on Vercel) ---
+app.get('/api/auth/status', (req, res) => {
+  res.json({ authenticated: isValidOwnerToken(extractBearerToken(req)) });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const password = String(req.body?.password ?? '');
+  if (!verifyOwnerPassword(password)) {
+    res.status(401).json({ error: 'Incorrect owner password' });
+    return;
+  }
+  res.json({ token: createOwnerToken() });
+});
+
+// Enforce Owner Auth on all /api/* routes except public auth + guest invite room routes
+app.use('/api', (req, res, next) => {
+  const p = req.path;
+  if (
+    p === '/health' ||
+    p === '/auth/login' ||
+    p === '/auth/status' ||
+    p.startsWith('/invites/verify/') ||
+    p === '/agent-room' ||
+    p === '/agent-room/message'
+  ) {
+    next();
+    return;
+  }
+  requireOwner(req, res, next);
+});
+
+app.get('/api/bootstrap', (_req, res) => {
+  res.json({
+    sessions: store.state.sessions,
+    documents: store.state.documents,
+    personas: store.state.personas,
+    workflows: store.state.workflows,
+    providers: store.state.providers.map(toPublicProvider),
+    emailConfig: toPublicEmailConfig(store.state.emailConfig),
+    emailLogs: store.state.emailLogs,
+    agentRoom: store.state.agentRoom,
+    invites: store.state.invites,
+  });
+});
+
+// --- Chat ---
+app.post('/api/chat', async (req, res) => {
+  const rawMessage = String(req.body?.message ?? '').trim();
+  const rawImages = Array.isArray(req.body?.images) ? req.body.images : [];
+  const images: ChatImage[] = rawImages
+    .slice(0, 4)
+    .filter(
+      (img: unknown): img is ChatImage =>
+        typeof img === 'object' &&
+        img !== null &&
+        typeof (img as ChatImage).dataUrl === 'string' &&
+        (img as ChatImage).dataUrl.startsWith('data:image/'),
+    )
+    .map((img: ChatImage) => ({
+      name: String(img.name || 'image').slice(0, 80),
+      dataUrl: img.dataUrl,
+    }));
+
+  const message = rawMessage || (images.length > 0 ? 'Describe and analyze the attached image(s).' : '');
+  if (!message) {
+    res.status(400).json({ error: 'Message or image is required' });
+    return;
+  }
+
+  const sessionId = req.body?.sessionId ? String(req.body.sessionId) : null;
+  const personaId = String(req.body?.personaId ?? 'persona-general');
+  const useRag = req.body?.useRag !== false;
+  const providerId = req.body?.providerId ? String(req.body.providerId) : null;
+
+  let session: ChatSession | undefined = sessionId
+    ? store.state.sessions.find((s) => s.id === sessionId)
+    : undefined;
+
+  if (!session) {
+    session = {
+      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
+      title: message.length > 46 ? `${message.slice(0, 46).trim()}...` : message,
+      personaId,
+      useRag,
+      messages: [],
+      updatedAt: new Date().toISOString(),
+    };
+    store.state.sessions.unshift(session);
+  } else {
+    session.personaId = personaId;
+    session.useRag = useRag;
+  }
+
+  const persona =
+    store.state.personas.find((p) => p.id === personaId) ?? store.state.personas[0];
+
+  const userMsg: ChatMessage = {
+    id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+    role: 'user',
+    content: message,
+    images: images.length > 0 ? images : undefined,
+    createdAt: new Date().toISOString(),
+  };
+
+  const priorHistory = [...session.messages];
+  session.messages.push(userMsg);
+
+  const hits = useRag ? retrieveChunks(message, store.state.chunks, 4) : [];
+
+  const result = await generateWithFailover(
+    store.state.providers,
+    providerId,
+    persona.systemPrompt,
+    message,
+    hits,
+    priorHistory,
+    images,
+    (ev) => notifyOwnerOnKeyError('Personal Chat', ev),
+  );
+
+  const assistantMsg: ChatMessage = {
+    id: `msg_${crypto.randomBytes(6).toString('hex')}`,
+    role: 'assistant',
+    content: result.answer,
+    createdAt: new Date().toISOString(),
+    providerUsed: result.providerUsed,
+    modelUsed: result.modelUsed,
+    latencyMs: result.latencyMs,
+    fallbackUsed: result.fallbackUsed,
+    citations: hits,
+  };
+
+  session.messages.push(assistantMsg);
+  session.updatedAt = new Date().toISOString();
+  store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  store.save();
+
+  res.json({ session, reply: assistantMsg, providers: store.state.providers.map(toPublicProvider) });
+});
+
+app.delete('/api/sessions/:id', (req, res) => {
+  store.state.sessions = store.state.sessions.filter((s) => s.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+// --- Personal RAG Files ---
+app.post('/api/documents', (req, res) => {
+  const title = String(req.body?.title ?? '').trim();
+  const content = String(req.body?.content ?? '').trim();
+  const tag = String(req.body?.tag ?? 'Notes').trim() || 'Notes';
+  const filename =
+    String(req.body?.filename ?? '').trim() ||
+    `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'note'}.txt`;
+
+  if (!title || !content) {
+    res.status(400).json({ error: 'Title and content are required' });
+    return;
+  }
+
+  const docId = `doc_${crypto.randomBytes(6).toString('hex')}`;
+  const chunks = buildDocumentChunks(docId, title, content);
+  const doc: KnowledgeDocument = {
+    id: docId,
+    title,
+    filename,
+    tag,
+    content,
+    chunkCount: chunks.length,
+    sizeBytes: Buffer.byteLength(content, 'utf8'),
+    createdAt: new Date().toISOString(),
+  };
+
+  store.state.documents.unshift(doc);
+  store.state.chunks.push(...chunks);
+  store.save();
+
+  res.status(201).json({ document: doc });
+});
+
+app.post('/api/documents/pdf', async (req, res) => {
+  const filename = String(req.body?.filename ?? 'document.pdf').trim() || 'document.pdf';
+  const title =
+    String(req.body?.title ?? '').trim() ||
+    filename.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ');
+  const tag = String(req.body?.tag ?? 'PDF').trim() || 'PDF';
+  const dataBase64 = String(req.body?.dataBase64 ?? '').trim();
+
+  if (!dataBase64) {
+    res.status(400).json({ error: 'PDF file data is required' });
+    return;
+  }
+
+  const cleanBase64 = dataBase64.includes(',') ? dataBase64.split(',')[1] : dataBase64;
+  const buffer = Buffer.from(cleanBase64, 'base64');
+  const parser = new PDFParse({ data: buffer });
+
+  try {
+    const parsed = await parser.getText();
+    const text = (parsed.text || '').trim();
+    if (!text) {
+      res.status(400).json({ error: 'No extractable text found in this PDF (scanned image PDFs need OCR).' });
+      return;
+    }
+
+    const docId = `doc_${crypto.randomBytes(6).toString('hex')}`;
+    const chunks = buildDocumentChunks(docId, title, text);
+    const doc: KnowledgeDocument = {
+      id: docId,
+      title,
+      filename,
+      tag,
+      content: text,
+      chunkCount: chunks.length,
+      sizeBytes: buffer.byteLength,
+      createdAt: new Date().toISOString(),
+    };
+
+    store.state.documents.unshift(doc);
+    store.state.chunks.push(...chunks);
+    store.save();
+    res.status(201).json({ document: doc });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? `Failed to parse PDF: ${err.message}` : 'Failed to parse PDF',
+    });
+  } finally {
+    await parser.destroy().catch(() => {});
+  }
+});
+
+app.delete('/api/documents/:id', (req, res) => {
+  store.state.documents = store.state.documents.filter((d) => d.id !== req.params.id);
+  store.state.chunks = store.state.chunks.filter((c) => c.documentId !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.post('/api/documents/search', (req, res) => {
+  const query = String(req.body?.query ?? '').trim();
+  if (!query) {
+    res.json({ hits: [] });
+    return;
+  }
+  res.json({ hits: retrieveChunks(query, store.state.chunks, 6) });
+});
+
+// --- Personas / AI Modes ---
+app.post('/api/personas', (req, res) => {
+  const name = String(req.body?.name ?? '').trim();
+  const description = String(req.body?.description ?? '').trim();
+  const systemPrompt = String(req.body?.systemPrompt ?? '').trim();
+
+  if (!name || !systemPrompt) {
+    res.status(400).json({ error: 'Name and system prompt are required' });
+    return;
+  }
+
+  const persona: Persona = {
+    id: `persona_${crypto.randomBytes(5).toString('hex')}`,
+    name,
+    description: description || 'Custom personal AI mode',
+    systemPrompt,
+  };
+
+  store.state.personas.push(persona);
+  store.save();
+  res.status(201).json({ persona });
+});
+
+app.delete('/api/personas/:id', (req, res) => {
+  const target = store.state.personas.find((p) => p.id === req.params.id);
+  if (target?.builtIn) {
+    res.status(400).json({ error: 'Built-in modes cannot be deleted' });
+    return;
+  }
+  store.state.personas = store.state.personas.filter((p) => p.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+// --- Personal Workflows / Automations ---
+app.post('/api/workflows', (req, res) => {
+  const name = String(req.body?.name ?? '').trim();
+  const description = String(req.body?.description ?? '').trim();
+  const promptTemplate = String(req.body?.promptTemplate ?? '').trim();
+  const useRag = Boolean(req.body?.useRag);
+  const webhookUrl = String(req.body?.webhookUrl ?? '').trim();
+
+  if (!name || !promptTemplate) {
+    res.status(400).json({ error: 'Workflow name and prompt template are required' });
+    return;
+  }
+  if (webhookUrl && !isSafeHttpUrl(webhookUrl)) {
+    res.status(400).json({ error: 'Invalid webhook URL' });
+    return;
+  }
+
+  const wf: PersonalWorkflow = {
+    id: `wf_${crypto.randomBytes(5).toString('hex')}`,
+    name,
+    description: description || 'Personal AI prompt automation',
+    promptTemplate,
+    useRag,
+    webhookUrl,
+    runCount: 0,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.state.workflows.unshift(wf);
+  store.save();
+  res.status(201).json({ workflow: wf });
+});
+
+app.delete('/api/workflows/:id', (req, res) => {
+  store.state.workflows = store.state.workflows.filter((w) => w.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.post('/api/workflows/:id/run', async (req, res) => {
+  const wf = store.state.workflows.find((w) => w.id === req.params.id);
+  if (!wf) {
+    res.status(404).json({ error: 'Workflow not found' });
+    return;
+  }
+
+  const input = String(req.body?.input ?? '').trim();
+  if (!input) {
+    res.status(400).json({ error: 'Provide input text to run this workflow' });
+    return;
+  }
+
+  const prompt = wf.promptTemplate.includes('{{input}}')
+    ? wf.promptTemplate.replace(/\{\{input\}\}/g, input)
+    : `${wf.promptTemplate}\n\n${input}`;
+
+  const hits = wf.useRag ? retrieveChunks(input, store.state.chunks, 4) : [];
+  const result = await generateWithFailover(
+    store.state.providers,
+    null,
+    'You are Abdul Wasay AI running a structured personal automation workflow. Return a clear, actionable, Markdown-formatted result.',
+    prompt,
+    hits,
+    [],
+    [],
+    (ev) => notifyOwnerOnKeyError(`Automation: ${wf.name}`, ev),
+  );
+
+  let webhookStatus: string | null = null;
+  if (wf.webhookUrl && isSafeHttpUrl(wf.webhookUrl)) {
+    try {
+      const controller = new AbortController();
+      const t = setTimeout(() => controller.abort(), 5000);
+      const r = await fetch(wf.webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          workflow: wf.name,
+          input,
+          output: result.answer,
+          provider: result.providerUsed,
+        }),
+      });
+      clearTimeout(t);
+      webhookStatus = r.ok ? `Webhook delivered (HTTP ${r.status})` : `Webhook HTTP ${r.status}`;
+    } catch (err) {
+      webhookStatus = `Webhook failed: ${err instanceof Error ? err.message : 'error'}`;
+    }
+  }
+
+  wf.runCount += 1;
+  store.save();
+
+  res.json({
+    workflow: wf,
+    output: result.answer,
+    providerUsed: result.providerUsed,
+    modelUsed: result.modelUsed,
+    latencyMs: result.latencyMs,
+    citations: hits,
+    webhookStatus,
+  });
+});
+
+// --- Free LLM Providers ---
+app.patch('/api/providers/:id', (req, res) => {
+  const provider = store.state.providers.find((p) => p.id === req.params.id);
+  if (!provider) {
+    res.status(404).json({ error: 'Provider not found' });
+    return;
+  }
+
+  if (typeof req.body?.model === 'string' && req.body.model.trim()) {
+    provider.model = req.body.model.trim();
+  }
+  if (typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()) {
+    if (!isSafeHttpUrl(req.body.baseUrl.trim())) {
+      res.status(400).json({ error: 'Invalid provider endpoint URL' });
+      return;
+    }
+    provider.baseUrl = req.body.baseUrl.trim();
+  }
+  if (typeof req.body?.apiKey === 'string') {
+    provider.apiKey = req.body.apiKey.trim();
+  }
+  if (typeof req.body?.enabled === 'boolean') {
+    provider.enabled = req.body.enabled;
+  }
+
+  store.save();
+  res.json({ provider: toPublicProvider(provider) });
+});
+
+app.post('/api/providers', (req, res) => {
+  const name = String(req.body?.name ?? '').trim();
+  const baseUrl = String(req.body?.baseUrl ?? '').trim();
+  const model = String(req.body?.model ?? '').trim();
+  const apiKey = String(req.body?.apiKey ?? '').trim();
+
+  if (!name || !baseUrl || !model) {
+    res.status(400).json({ error: 'Name, endpoint URL, and model are required' });
+    return;
+  }
+  if (!isSafeHttpUrl(baseUrl)) {
+    res.status(400).json({ error: 'Invalid endpoint URL' });
+    return;
+  }
+
+  const provider: LlmProvider = {
+    id: `prov_${crypto.randomBytes(5).toString('hex')}`,
+    name,
+    baseUrl,
+    model,
+    apiKey,
+    enabled: true,
+    priority: store.state.providers.length + 1,
+    signupUrl: '',
+    lastStatus: 'untested',
+    lastLatencyMs: null,
+    lastError: null,
+  };
+
+  store.state.providers.push(provider);
+  store.save();
+  res.status(201).json({ provider: toPublicProvider(provider) });
+});
+
+app.delete('/api/providers/:id', (req, res) => {
+  store.state.providers = store.state.providers.filter((p) => p.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.post('/api/providers/:id/test', async (req, res) => {
+  const provider = store.state.providers.find((p) => p.id === req.params.id);
+  if (!provider) {
+    res.status(404).json({ error: 'Provider not found' });
+    return;
+  }
+  const result = await testProviderConnection(provider);
+  if (!result.ok) {
+    notifyOwnerOnKeyError('Provider Test', {
+      providerId: provider.id,
+      providerName: provider.name,
+      model: provider.model,
+      error: result.message,
+    });
+  }
+  store.save();
+  res.json({ ...result, provider: toPublicProvider(provider) });
+});
+
+// --- Email (Resend API + Gmail/Custom SMTP) ---
+app.get('/api/email/config', (_req, res) => {
+  res.json({
+    emailConfig: toPublicEmailConfig(store.state.emailConfig),
+    emailLogs: store.state.emailLogs,
+  });
+});
+
+app.patch('/api/email/config', (req, res) => {
+  const cfg = store.state.emailConfig;
+  if (req.body?.provider === 'resend' || req.body?.provider === 'smtp') {
+    cfg.provider = req.body.provider;
+  }
+  if (typeof req.body?.fromEmail === 'string') cfg.fromEmail = req.body.fromEmail.trim();
+  if (typeof req.body?.resendApiKey === 'string') cfg.resendApiKey = req.body.resendApiKey.trim();
+  if (typeof req.body?.smtpHost === 'string') cfg.smtpHost = req.body.smtpHost.trim();
+  if (req.body?.smtpPort !== undefined) {
+    const port = Number(req.body.smtpPort);
+    if (Number.isFinite(port) && port > 0 && port <= 65535) cfg.smtpPort = port;
+  }
+  if (typeof req.body?.smtpUser === 'string') cfg.smtpUser = req.body.smtpUser.trim();
+  if (typeof req.body?.smtpPass === 'string') cfg.smtpPass = req.body.smtpPass.trim();
+  if (typeof req.body?.ownerAlertEmail === 'string') {
+    cfg.ownerAlertEmail = req.body.ownerAlertEmail.trim();
+  }
+  if (typeof req.body?.alertOnKeyError === 'boolean') {
+    cfg.alertOnKeyError = req.body.alertOnKeyError;
+  }
+
+  store.save();
+  res.json({ emailConfig: toPublicEmailConfig(cfg) });
+});
+
+app.post('/api/email/draft', async (req, res) => {
+  const instructions = String(req.body?.instructions ?? '').trim();
+  const to = String(req.body?.to ?? '').trim();
+  if (!instructions) {
+    res.status(400).json({ error: 'Tell the AI what email to draft' });
+    return;
+  }
+
+  const hits = retrieveChunks(instructions, store.state.chunks, 3);
+  const result = await generateWithFailover(
+    store.state.providers,
+    null,
+    'You write clear, concise, professional emails for Abdul Wasay. Reply ONLY with:\nSubject: <one line subject>\n\n<email body>\nNo extra commentary.',
+    `Draft an email${to ? ` to ${to}` : ''} about: ${instructions}`,
+    hits,
+    [],
+    [],
+    (ev) => notifyOwnerOnKeyError('AI Email Draft', ev),
+  );
+
+  const lines = result.answer.trim().split('\n');
+  let subject = 'Quick update from Abdul Wasay';
+  let body = result.answer.trim();
+  if (/^subject:/i.test(lines[0] || '')) {
+    subject = lines[0].replace(/^subject:\s*/i, '').trim() || subject;
+    body = lines.slice(1).join('\n').trim();
+  }
+
+  res.json({ subject, body, providerUsed: result.providerUsed, latencyMs: result.latencyMs });
+});
+
+app.post('/api/email/send', async (req, res) => {
+  const to = String(req.body?.to ?? '').trim();
+  const subject = String(req.body?.subject ?? '').trim();
+  const body = String(req.body?.body ?? '').trim();
+
+  if (!isValidEmail(to)) {
+    res.status(400).json({ error: 'Enter a valid recipient email address' });
+    return;
+  }
+  if (!subject || !body) {
+    res.status(400).json({ error: 'Subject and email body are required' });
+    return;
+  }
+
+  const sent = await sendEmailMessage(store.state.emailConfig, { to, subject, body });
+  const log: EmailLog = {
+    id: `mail_${crypto.randomBytes(5).toString('hex')}`,
+    to,
+    subject,
+    body,
+    provider: store.state.emailConfig.provider,
+    status: sent.ok ? 'sent' : 'failed',
+    detail: sent.ok ? `Delivered (${sent.id})` : sent.error || 'Failed to send',
+    createdAt: new Date().toISOString(),
+  };
+
+  store.state.emailLogs.unshift(log);
+  store.state.emailLogs = store.state.emailLogs.slice(0, 50);
+  store.save();
+
+  if (!sent.ok) {
+    res.status(400).json({ error: sent.error || 'Email send failed', log });
+    return;
+  }
+  res.json({ ok: true, id: sent.id, log });
+});
+
+// --- Multi-Agent Group Chat (Agent Room — CircleChat-style, Vercel-compatible) ---
+const ROOM_AGENTS = [
+  {
+    id: 'planner',
+    name: 'Planner',
+    prompt:
+      'You are @Planner in Abdul Wasay’s AI Agent Room. Break the user’s goal into crisp, practical steps and architecture decisions in 4-6 short bullets.',
+  },
+  {
+    id: 'coder',
+    name: 'Coder',
+    prompt:
+      'You are @Coder in Abdul Wasay’s AI Agent Room. Build directly on @Planner’s plan and write clean, minimal, copy-paste-ready code.',
+  },
+  {
+    id: 'reviewer',
+    name: 'Reviewer',
+    prompt:
+      'You are @Reviewer in Abdul Wasay’s AI Agent Room. Check the plan and code above for bugs, edge cases, or security risks and give 2-4 crisp fixes.',
+  },
+] as const;
+
+// --- Team Invites for Shared Agent Room ---
+app.get('/api/invites', (_req, res) => {
+  res.json({ invites: store.state.invites });
+});
+
+app.post('/api/invites', async (req, res) => {
+  const email = String(req.body?.email ?? '').trim();
+  const origin =
+    String(req.body?.origin ?? '').trim() ||
+    `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+
+  if (email && !isValidEmail(email)) {
+    res.status(400).json({ error: 'Enter a valid email address or leave blank for a shareable link' });
+    return;
+  }
+
+  const invite: RoomInvite = {
+    id: `inv_${crypto.randomBytes(5).toString('hex')}`,
+    token: crypto.randomBytes(12).toString('hex'),
+    email,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.state.invites.unshift(invite);
+  store.state.invites = store.state.invites.slice(0, 30);
+  store.save();
+
+  const link = `${origin.replace(/\/$/, '')}/?invite=${invite.token}`;
+  let emailStatus: string | null = null;
+
+  if (email) {
+    const sent = await sendEmailMessage(store.state.emailConfig, {
+      to: email,
+      subject: 'Abdul Wasay invited you to his AI Agent Room',
+      body: [
+        'Hi,',
+        '',
+        'Abdul Wasay invited you to collaborate in his live AI Agent Room (@Planner, @Coder, @Reviewer).',
+        '',
+        `Join here: ${link}`,
+        '',
+        '— Abdul Wasay AI',
+      ].join('\n'),
+    });
+    emailStatus = sent.ok ? `Invite emailed to ${email}` : `Link created (email failed: ${sent.error})`;
+  }
+
+  res.status(201).json({ invite, link, emailStatus });
+});
+
+app.delete('/api/invites/:id', (req, res) => {
+  store.state.invites = store.state.invites.filter((i) => i.id !== req.params.id);
+  store.save();
+  res.json({ ok: true });
+});
+
+app.get('/api/invites/verify/:token', (req, res) => {
+  const invite = store.state.invites.find((i) => i.token === req.params.token);
+  if (!invite) {
+    res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
+    return;
+  }
+  res.json({ ok: true, invite: { id: invite.id, email: invite.email }, agentRoom: store.state.agentRoom });
+});
+
+app.get('/api/agent-room', (req, res) => {
+  const isOwner = isValidOwnerToken(extractBearerToken(req));
+  const guestToken = typeof req.query.invite === 'string' ? req.query.invite : '';
+  const validGuest = Boolean(guestToken && store.state.invites.some((i) => i.token === guestToken));
+  if (!isOwner && !validGuest) {
+    res.status(401).json({ error: 'Owner sign-in or valid invite required' });
+    return;
+  }
+  res.json({ agentRoom: store.state.agentRoom });
+});
+
+app.post('/api/agent-room/message', async (req, res) => {
+  const message = String(req.body?.message ?? '').trim();
+  const useRag = req.body?.useRag !== false;
+  const inviteToken = req.body?.inviteToken ? String(req.body.inviteToken) : null;
+  const isOwner = isValidOwnerToken(extractBearerToken(req));
+  const senderName = String(req.body?.senderName ?? 'Abdul Wasay').trim().slice(0, 40) || 'Abdul Wasay';
+
+  if (!isOwner) {
+    if (!inviteToken) {
+      res.status(401).json({ error: 'Owner sign-in or valid invite required' });
+      return;
+    }
+    const inv = store.state.invites.find((i) => i.token === inviteToken);
+    if (!inv) {
+      res.status(403).json({ error: 'Invite link is no longer valid' });
+      return;
+    }
+    if (!inv.acceptedBy) {
+      inv.acceptedBy = senderName;
+      inv.acceptedAt = new Date().toISOString();
+    }
+  }
+
+  if (!message) {
+    res.status(400).json({ error: 'Message cannot be empty' });
+    return;
+  }
+
+  const userEntry: AgentRoomMessage = {
+    id: `arm_${crypto.randomBytes(5).toString('hex')}`,
+    senderType: 'user',
+    senderName,
+    content: message,
+    createdAt: new Date().toISOString(),
+  };
+  store.state.agentRoom.push(userEntry);
+
+  const lower = message.toLowerCase();
+  const mentioned = ROOM_AGENTS.filter((a) => lower.includes(`@${a.id}`));
+  const activeAgents = mentioned.length > 0 ? mentioned : [...ROOM_AGENTS];
+
+  const hits = useRag ? retrieveChunks(message, store.state.chunks, 3) : [];
+  const newReplies: AgentRoomMessage[] = [];
+
+  for (const agent of activeAgents) {
+    const contextHistory: ChatMessage[] = store.state.agentRoom.slice(-8).map((m) => ({
+      id: m.id,
+      role: m.senderType === 'user' ? 'user' : 'assistant',
+      content: m.senderType === 'user' ? m.content : `[${m.senderName}]: ${m.content}`,
+      createdAt: m.createdAt,
+    }));
+
+    const result = await generateWithFailover(
+      store.state.providers,
+      null,
+      agent.prompt,
+      message,
+      hits,
+      contextHistory,
+      [],
+      (ev) => notifyOwnerOnKeyError(`Agent Room (@${agent.name})`, ev),
+    );
+
+    const agentEntry: AgentRoomMessage = {
+      id: `arm_${crypto.randomBytes(5).toString('hex')}`,
+      senderType: 'agent',
+      senderName: agent.name,
+      agentId: agent.id,
+      content: result.answer,
+      providerUsed: result.providerUsed,
+      latencyMs: result.latencyMs,
+      createdAt: new Date().toISOString(),
+    };
+    store.state.agentRoom.push(agentEntry);
+    newReplies.push(agentEntry);
+  }
+
+  store.state.agentRoom = store.state.agentRoom.slice(-60);
+  store.save();
+
+  res.json({ userMessage: userEntry, replies: newReplies, agentRoom: store.state.agentRoom });
+});
+
+app.delete('/api/agent-room', (_req, res) => {
+  store.state.agentRoom = [];
+  store.save();
+  res.json({ ok: true });
+});
+
+// JSON error middleware
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err instanceof SyntaxError) {
+    res.status(400).json({ error: 'Invalid JSON request body' });
+    return;
+  }
+  if (err) {
+    res.status(500).json({ error: 'Internal server error' });
+    return;
+  }
+  next();
+});
+
+if (fs.existsSync(DIST_DIR)) {
+  app.use(
+    express.static(DIST_DIR, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'no-store');
+        }
+      },
+    }),
+  );
+  app.get('/{*splat}', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT || 3000);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Abdul Wasay AI running at http://localhost:${PORT}`);
+  });
+}
+
+export default app;
