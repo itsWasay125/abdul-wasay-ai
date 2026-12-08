@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useRef,
@@ -43,13 +45,24 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiRequest, getOwnerToken, setOwnerToken } from './api';
-import { AgentRoomView } from './components/AgentRoomView';
-import { EmailView } from './components/EmailView';
-import { FilesRagView } from './components/FilesRagView';
 import { MarkdownText } from './components/MarkdownText';
-import { ModelsView } from './components/ModelsView';
 import { ThinkingIndicator } from './components/ThinkingIndicator';
-import { WorkflowsView } from './components/WorkflowsView';
+
+const AgentRoomView = lazy(() =>
+  import('./components/AgentRoomView').then((m) => ({ default: m.AgentRoomView })),
+);
+const EmailView = lazy(() =>
+  import('./components/EmailView').then((m) => ({ default: m.EmailView })),
+);
+const FilesRagView = lazy(() =>
+  import('./components/FilesRagView').then((m) => ({ default: m.FilesRagView })),
+);
+const ModelsView = lazy(() =>
+  import('./components/ModelsView').then((m) => ({ default: m.ModelsView })),
+);
+const WorkflowsView = lazy(() =>
+  import('./components/WorkflowsView').then((m) => ({ default: m.WorkflowsView })),
+);
 import type {
   AgentRoomMessage,
   BootstrapResponse,
@@ -320,6 +333,13 @@ export function App() {
     setActiveSessionId(null);
     setView('chat');
   }
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    };
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -794,12 +814,14 @@ export function App() {
 
     return (
       <div className="h-screen bg-[var(--bg)] text-[var(--text)] flex flex-col">
-        <AgentRoomView
-          messages={agentRoom}
-          docCount={documents.length}
-          guestMode={{ token: inviteTokenFromUrl, name: guestJoinedName }}
-          onMessagesChange={setAgentRoom}
-        />
+        <Suspense fallback={<div className="p-8 text-[15px] text-[var(--muted)]">Loading...</div>}>
+          <AgentRoomView
+            messages={agentRoom}
+            docCount={documents.length}
+            guestMode={{ token: inviteTokenFromUrl, name: guestJoinedName }}
+            onMessagesChange={setAgentRoom}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -1110,45 +1132,47 @@ export function App() {
             <Plus className="w-4 h-4" />
           </button>
         </div>
-        {view === 'agents' ? (
-          <AgentRoomView
-            messages={agentRoom}
-            docCount={documents.length}
-            invites={invites}
-            isOwner={isOwner}
-            onMessagesChange={setAgentRoom}
-            onInvitesChange={setInvites}
-          />
-        ) : null}
-
-        {isOwner && view === 'email' ? (
-          <div className="flex-1 overflow-y-auto">
-            <EmailView
-              config={emailConfig}
-              logs={emailLogs}
-              onConfigChange={setEmailConfig}
-              onLogsChange={setEmailLogs}
+        <Suspense fallback={<div className="p-8 text-[15px] text-[var(--muted)]">Loading...</div>}>
+          {view === 'agents' ? (
+            <AgentRoomView
+              messages={agentRoom}
+              docCount={documents.length}
+              invites={invites}
+              isOwner={isOwner}
+              onMessagesChange={setAgentRoom}
+              onInvitesChange={setInvites}
             />
-          </div>
-        ) : null}
+          ) : null}
 
-        {view === 'files' ? (
-          <div className="flex-1 overflow-y-auto">
-            <FilesRagView documents={documents} isOwner={isOwner} onDocumentsChange={setDocuments} />
-          </div>
-        ) : null}
+          {isOwner && view === 'email' ? (
+            <div className="flex-1 overflow-y-auto">
+              <EmailView
+                config={emailConfig}
+                logs={emailLogs}
+                onConfigChange={setEmailConfig}
+                onLogsChange={setEmailLogs}
+              />
+            </div>
+          ) : null}
 
-        {view === 'workflows' ? (
-          <div className="flex-1 overflow-y-auto">
-            <WorkflowsView workflows={workflows} isOwner={isOwner} onWorkflowsChange={setWorkflows} />
-          </div>
-        ) : null}
+          {view === 'files' ? (
+            <div className="flex-1 overflow-y-auto">
+              <FilesRagView documents={documents} isOwner={isOwner} onDocumentsChange={setDocuments} />
+            </div>
+          ) : null}
 
-        {isOwner && view === 'models' ? (
-          <div className="flex-1 overflow-y-auto">
-            <ModelsView providers={providers} onProvidersChange={setProviders} />
-          </div>
-        ) : null}
+          {view === 'workflows' ? (
+            <div className="flex-1 overflow-y-auto">
+              <WorkflowsView workflows={workflows} isOwner={isOwner} onWorkflowsChange={setWorkflows} />
+            </div>
+          ) : null}
+
+          {isOwner && view === 'models' ? (
+            <div className="flex-1 overflow-y-auto">
+              <ModelsView providers={providers} onProvidersChange={setProviders} />
+            </div>
+          ) : null}
+        </Suspense>
 
         {view === 'chat' ? (
           isEmptyChat ? (

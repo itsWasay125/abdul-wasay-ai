@@ -40,23 +40,29 @@ export function AgentRoomView({
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const currentName = guestMode ? guestMode.name : isOwner ? 'Abdul Wasay' : 'Member';
+  const guestToken = guestMode?.token;
+  const msgCountRef = useRef(messages.length);
+  msgCountRef.current = messages.length;
+  const onMessagesChangeRef = useRef(onMessagesChange);
+  onMessagesChangeRef.current = onMessagesChange;
 
-  // Live 2.5s sync so owner and invited teammates see messages in real time
+  // Live 2.5s sync (pauses when tab is hidden; primitive deps avoid interval churn)
   useEffect(() => {
-    const pollUrl = guestMode
-      ? `/api/agent-room?invite=${encodeURIComponent(guestMode.token)}`
+    const pollUrl = guestToken
+      ? `/api/agent-room?invite=${encodeURIComponent(guestToken)}`
       : '/api/agent-room';
     const id = setInterval(() => {
+      if (document.hidden) return;
       apiRequest<{ agentRoom: AgentRoomMessage[] }>(pollUrl)
         .then((res) => {
-          if (res.agentRoom.length !== messages.length) {
-            onMessagesChange(res.agentRoom);
+          if (res.agentRoom.length !== msgCountRef.current) {
+            onMessagesChangeRef.current(res.agentRoom);
           }
         })
         .catch(() => {});
     }, 2500);
     return () => clearInterval(id);
-  }, [guestMode, messages.length, onMessagesChange]);
+  }, [guestToken]);
 
   const displayedMessages = pendingMsg ? [...messages, pendingMsg] : messages;
 
