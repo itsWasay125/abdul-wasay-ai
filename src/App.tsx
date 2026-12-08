@@ -106,6 +106,48 @@ async function compressImageFile(file: File): Promise<string> {
   });
 }
 
+// Persist chats in browser localStorage per role so Vercel deploys / cold starts never wipe old chats
+function loadSavedSessions(role: 'owner' | 'member'): ChatSession[] {
+  try {
+    const raw = localStorage.getItem(`aw_ai_sessions_${role}`);
+    const parsed = raw ? (JSON.parse(raw) as ChatSession[]) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSessionsLocal(role: 'owner' | 'member', list: ChatSession[]): void {
+  const key = `aw_ai_sessions_${role}`;
+  const trimmed = list.slice(0, 50);
+  try {
+    localStorage.setItem(key, JSON.stringify(trimmed));
+  } catch {
+    // Strip heavy base64 image payloads if storage quota is tight
+    const compact = trimmed.map((s) => ({
+      ...s,
+      messages: s.messages.map((m) => (m.images ? { ...m, images: undefined } : m)),
+    }));
+    try {
+      localStorage.setItem(key, JSON.stringify(compact));
+    } catch {
+      // Ignore if storage is disabled
+    }
+  }
+}
+
+function mergeSessions(serverList: ChatSession[], localList: ChatSession[]): ChatSession[] {
+  const map = new Map<string, ChatSession>();
+  for (const s of localList) map.set(s.id, s);
+  for (const s of serverList) {
+    const existing = map.get(s.id);
+    if (!existing || s.messages.length >= existing.messages.length || s.updatedAt > existing.updatedAt) {
+      map.set(s.id, s);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 const QUICK_ACTIONS = [
   { icon: Code2, label: 'Generate Code', prompt: 'Write a clean TypeScript React component with Tailwind CSS for a modern pricing table.' },
   { icon: Rocket, label: 'Launch App', prompt: 'Give me a step-by-step architecture and launch checklist for an AI SaaS MVP.' },
@@ -209,7 +251,9 @@ export function App() {
     const res = await apiRequest<BootstrapResponse>('/api/bootstrap');
     const role = res.role === 'member' ? 'member' : 'owner';
     setAuthRole(role);
-    setSessions(res.sessions);
+    const merged = mergeSessions(res.sessions, loadSavedSessions(role));
+    setSessions(merged);
+    saveSessionsLocal(role, merged);
     setDocuments(res.documents);
     setPersonas(res.personas);
     setWorkflows(res.workflows);
@@ -465,10 +509,23 @@ export function App() {
 
       setPendingUserMsg(null);
       setSessions((prev) => {
-        const exists = prev.some((s) => s.id === res.session.id);
-        return exists
-          ? prev.map((s) => (s.id === res.session.id ? res.session : s))
-          : [res.session, ...prev];
+        const existing = prev.find((s) => s.id === res.session.id);
+        let updatedSession = res.session;
+        // Preserve full local message history if a Vercel cold start only had the last 16 turns
+        if (existing && existing.messages.length + 2 > res.session.messages.length) {
+          const newTail = res.session.messages.slice(-2);
+          updatedSession = {
+            ...res.session,
+            title: existing.title,
+            messages: [...existing.messages, ...newTail],
+          };
+        }
+        const next = existing
+          ? prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
+          : [updatedSession, ...prev];
+        next.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        saveSessionsLocal(authRole, next);
+        return next;
       });
       setActiveSessionId(res.session.id);
       setProviders(res.providers);
@@ -486,7 +543,11 @@ export function App() {
   async function deleteSession(id: string) {
     try {
       await apiRequest(`/api/sessions/${id}`, { method: 'DELETE' });
-      setSessions((prev) => prev.filter((s) => s.id !== id));
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== id);
+        saveSessionsLocal(authRole, next);
+        return next;
+      });
       if (activeSessionId === id) setActiveSessionId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
