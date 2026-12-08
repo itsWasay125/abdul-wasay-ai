@@ -46,6 +46,7 @@ import { EmailView } from './components/EmailView';
 import { FilesRagView } from './components/FilesRagView';
 import { MarkdownText } from './components/MarkdownText';
 import { ModelsView } from './components/ModelsView';
+import { ThinkingIndicator } from './components/ThinkingIndicator';
 import { WorkflowsView } from './components/WorkflowsView';
 import type {
   AgentRoomMessage,
@@ -74,6 +75,33 @@ interface BrowserSpeechRecognition {
   onerror: (() => void) | null;
   start: () => void;
   stop: () => void;
+}
+
+// Resize large images client-side so chat sends stay fast and under Vercel's payload limit
+async function compressImageFile(file: File): Promise<string> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error('Failed to read image'));
+    r.readAsDataURL(file);
+  });
+  if (file.size <= 350_000) return rawUrl;
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 1400;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return resolve(rawUrl);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = () => resolve(rawUrl);
+    img.src = rawUrl;
+  });
 }
 
 const QUICK_ACTIONS = [
@@ -138,6 +166,8 @@ export function App() {
   const [attachedFiles, setAttachedFiles] = useState<Array<{ id: string; name: string; chunks: number }>>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [sending, setSending] = useState(false);
+  const [pendingUserMsg, setPendingUserMsg] = useState<ChatMessage | null>(null);
+  const [thinkingLabel, setThinkingLabel] = useState('Thinking');
   const [error, setError] = useState<string | null>(null);
 
   // Voice input (STT) + Voice output (TTS) + copy/sources UI
@@ -153,7 +183,10 @@ export function App() {
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const isEmptyChat = !activeSession || activeSession.messages.length === 0;
+  const displayedMessages = pendingUserMsg
+    ? [...(activeSession?.messages ?? []), pendingUserMsg]
+    : (activeSession?.messages ?? []);
+  const isEmptyChat = displayedMessages.length === 0;
   const logoSrc = theme === 'dark' ? '/aw-ai-logo-dark.svg' : '/aw-ai-logo-light.svg';
 
   const hasLiveProvider = providers.some(
@@ -239,7 +272,7 @@ export function App() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSession?.messages.length, sending]);
+  }, [displayedMessages.length, sending]);
 
   const adjustHeight = useCallback((reset?: boolean) => {
     const el = textareaRef.current;
@@ -310,13 +343,12 @@ export function App() {
 
     for (const file of files) {
       if (file.type.startsWith('image/')) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const r = new FileReader();
-          r.onload = () => resolve(String(r.result || ''));
-          r.onerror = () => reject(new Error('Failed to read image'));
-          r.readAsDataURL(file);
-        });
-        setAttachedImages((prev) => [...prev.slice(0, 3), { name: file.name, dataUrl }]);
+        try {
+          const dataUrl = await compressImageFile(file);
+          setAttachedImages((prev) => [...prev.slice(0, 3), { name: file.name, dataUrl }]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Failed to read image');
+        }
       } else if (file.name.toLowerCase().endsWith('.pdf')) {
         setUploadingFile(true);
         try {
@@ -376,13 +408,29 @@ export function App() {
 
   async function sendMessage(text: string) {
     const trimmed = text.trim();
-    if ((!trimmed && attachedImages.length === 0) || sending) return;
+    if ((!trimmed && attachedImages.length === 0) || sending || uploadingFile) return;
     setError(null);
     const imagesToSend = [...attachedImages];
+    const filesToSend = [...attachedFiles];
     setInput('');
     setAttachedImages([]);
     setAttachedFiles([]);
     adjustHeight(true);
+    setThinkingLabel(
+      imagesToSend.length > 0
+        ? 'Analyzing image'
+        : filesToSend.length > 0
+          ? 'Reading your files'
+          : 'Thinking',
+    );
+    // Show the user's message immediately so Enter feels instant instead of lagging
+    setPendingUserMsg({
+      id: `pending-${Date.now()}`,
+      role: 'user',
+      content: trimmed || 'Analyze the attached image(s).',
+      images: imagesToSend.length > 0 ? imagesToSend : undefined,
+      createdAt: new Date().toISOString(),
+    });
     setSending(true);
     setView('chat');
 
@@ -403,6 +451,7 @@ export function App() {
         }),
       });
 
+      setPendingUserMsg(null);
       setSessions((prev) => {
         const exists = prev.some((s) => s.id === res.session.id);
         return exists
@@ -412,8 +461,10 @@ export function App() {
       setActiveSessionId(res.session.id);
       setProviders(res.providers);
     } catch (err) {
+      setPendingUserMsg(null);
       setInput(trimmed);
       setAttachedImages(imagesToSend);
+      setAttachedFiles(filesToSend);
       setError(err instanceof Error ? err.message : 'Message failed');
     } finally {
       setSending(false);
@@ -577,7 +628,7 @@ export function App() {
 
           <button
             type="submit"
-            disabled={sending || (!input.trim() && attachedImages.length === 0)}
+            disabled={sending || uploadingFile || (!input.trim() && attachedImages.length === 0)}
             aria-label="Send"
             className="h-10 w-10 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-35 hover:opacity-90 flex items-center justify-center shrink-0 transition-opacity cursor-pointer"
           >
@@ -1020,7 +1071,7 @@ export function App() {
             <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg)]">
               <div className="flex-1 overflow-y-auto px-6 py-8">
                 <div className="max-w-[820px] mx-auto space-y-7">
-                  {activeSession.messages.map((msg) => (
+                  {displayedMessages.map((msg) => (
                     <div
                       key={msg.id}
                       className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
@@ -1141,9 +1192,7 @@ export function App() {
                     </div>
                   ))}
 
-                  {sending ? (
-                    <div className="text-[15px] font-mono text-[var(--muted)]">Thinking...</div>
-                  ) : null}
+                  {sending ? <ThinkingIndicator label={thinkingLabel} /> : null}
 
                   {error ? (
                     <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">

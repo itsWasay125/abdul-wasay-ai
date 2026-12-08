@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowUp, BookOpen, Check, Copy, Link2, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { apiRequest } from '../api';
 import { MarkdownText } from './MarkdownText';
+import { ThinkingIndicator } from './ThinkingIndicator';
 import type { AgentRoomMessage, RoomInvite } from '../types';
 
 interface AgentRoomViewProps {
@@ -26,6 +27,7 @@ export function AgentRoomView({
   const [input, setInput] = useState('');
   const [useRag, setUseRag] = useState(true);
   const [sending, setSending] = useState(false);
+  const [pendingMsg, setPendingMsg] = useState<AgentRoomMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showInvite, setShowInvite] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -54,9 +56,11 @@ export function AgentRoomView({
     return () => clearInterval(id);
   }, [guestMode, messages.length, onMessagesChange]);
 
+  const displayedMessages = pendingMsg ? [...messages, pendingMsg] : messages;
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, sending]);
+  }, [displayedMessages.length, sending]);
 
   async function handleSend(e: FormEvent) {
     e.preventDefault();
@@ -64,6 +68,13 @@ export function AgentRoomView({
     if (!text || sending) return;
     setError(null);
     setInput('');
+    setPendingMsg({
+      id: `pending-${Date.now()}`,
+      senderName: currentName,
+      senderType: 'user',
+      content: text,
+      createdAt: new Date().toISOString(),
+    });
     setSending(true);
     try {
       const res = await apiRequest<{ agentRoom: AgentRoomMessage[] }>('/api/agent-room/message', {
@@ -75,8 +86,10 @@ export function AgentRoomView({
           inviteToken: guestMode?.token,
         }),
       });
+      setPendingMsg(null);
       onMessagesChange(res.agentRoom);
     } catch (err) {
+      setPendingMsg(null);
       setInput(text);
       setError(err instanceof Error ? err.message : 'Agent room request failed');
     } finally {
@@ -283,7 +296,7 @@ export function AgentRoomView({
 
       <div className="flex-1 overflow-y-auto px-6 py-7">
         <div className="max-w-[840px] mx-auto space-y-6">
-          {messages.length === 0 ? (
+          {displayedMessages.length === 0 ? (
             <div className="pt-10 text-center space-y-4">
               <h2 className="text-[24px] font-semibold text-[var(--text)]">
                 Talk to your team and AI agents in one thread
@@ -293,7 +306,7 @@ export function AgentRoomView({
               </p>
             </div>
           ) : (
-            messages.map((m) => {
+            displayedMessages.map((m) => {
               const isMe = m.senderType === 'user' && m.senderName === currentName;
               return (
                 <div
@@ -332,11 +345,7 @@ export function AgentRoomView({
             })
           )}
 
-          {sending ? (
-            <div className="text-[15px] font-mono text-[var(--muted)]">
-              Agents collaborating...
-            </div>
-          ) : null}
+          {sending ? <ThinkingIndicator label="Agents collaborating" /> : null}
 
           {error ? (
             <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">
