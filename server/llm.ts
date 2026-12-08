@@ -83,7 +83,7 @@ async function callOpenAiCompatible(
 
     const messages = [
       { role: 'system', content: systemPrompt },
-      ...history.slice(-10).map((m) => ({ role: m.role, content: m.content })),
+      ...history.slice(-16).map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: userContent },
     ];
 
@@ -141,7 +141,11 @@ export async function generateWithFailover(
       ]
     : enabled;
 
-  const systemPrompt = buildSystemPrompt(baseSystemPrompt, hits);
+  const continuityNote =
+    history.length > 0
+      ? '\n\nContinue this ongoing conversation directly using the prior messages above. Never greet or reset with "How can I help?"; if the user sends a short follow-up like "?" or "explain", directly clarify or expand on the previous topic.'
+      : '';
+  const systemPrompt = buildSystemPrompt(baseSystemPrompt + continuityNote, hits);
   const simpleHistory = history.map((m) => ({ role: m.role, content: m.content }));
   let hadError = false;
 

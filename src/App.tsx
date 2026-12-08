@@ -439,6 +439,10 @@ export function App() {
     setView('chat');
 
     try {
+      const recentHistory = (activeSession?.messages ?? []).slice(-16).map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
       const res = await apiRequest<{
         session: ChatSession;
         reply: ChatMessage;
@@ -449,6 +453,7 @@ export function App() {
           sessionId: activeSessionId,
           message: trimmed,
           images: imagesToSend,
+          history: recentHistory,
           personaId: selectedPersonaId,
           useRag,
           providerId: selectedProviderId || null,

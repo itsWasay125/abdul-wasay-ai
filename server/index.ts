@@ -203,6 +203,25 @@ app.post('/api/chat', async (req, res) => {
   const useRag = req.body?.useRag !== false;
   const providerId = isOwner && req.body?.providerId ? String(req.body.providerId) : null;
 
+  // Client-sent recent history guarantees seamless context across model switches & Vercel cold starts
+  const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+  const clientHistory: ChatMessage[] = rawClientHistory
+    .slice(-16)
+    .filter(
+      (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
+        typeof m === 'object' &&
+        m !== null &&
+        ((m as { role?: unknown }).role === 'user' || (m as { role?: unknown }).role === 'assistant') &&
+        typeof (m as { content?: unknown }).content === 'string' &&
+        (m as { content: string }).content.trim().length > 0,
+    )
+    .map((m: { role: 'user' | 'assistant'; content: string }, idx: number) => ({
+      id: `hist_${idx}`,
+      role: m.role,
+      content: m.content.slice(0, 6000),
+      createdAt: new Date().toISOString(),
+    }));
+
   let session: ChatSession | undefined = sessionId
     ? store.state.sessions.find(
         (s) => s.id === sessionId && (isOwner ? s.ownerRole !== 'member' : s.ownerRole === 'member'),
@@ -210,12 +229,13 @@ app.post('/api/chat', async (req, res) => {
     : undefined;
 
   if (!session) {
+    const firstUserMsg = clientHistory.find((m) => m.role === 'user')?.content || message;
     session = {
-      id: `chat_${crypto.randomBytes(6).toString('hex')}`,
-      title: message.length > 46 ? `${message.slice(0, 46).trim()}...` : message,
+      id: sessionId || `chat_${crypto.randomBytes(6).toString('hex')}`,
+      title: firstUserMsg.length > 46 ? `${firstUserMsg.slice(0, 46).trim()}...` : firstUserMsg,
       personaId,
       useRag,
-      messages: [],
+      messages: [...clientHistory],
       updatedAt: new Date().toISOString(),
       ownerRole: role,
     };
@@ -223,6 +243,9 @@ app.post('/api/chat', async (req, res) => {
   } else {
     session.personaId = personaId;
     session.useRag = useRag;
+    if (session.messages.length === 0 && clientHistory.length > 0) {
+      session.messages = [...clientHistory];
+    }
   }
 
   const persona =
