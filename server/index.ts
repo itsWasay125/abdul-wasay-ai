@@ -6,8 +6,10 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
   createAuthToken,
+  createLifetimeInviteToken,
   extractBearerToken,
   getTokenInfo,
+  isValidLifetimeInviteToken,
   requireAuth,
   requireOwner,
   verifyPassword,
@@ -186,7 +188,7 @@ app.get('/api/bootstrap', (_req, res) => {
     emailConfig: isOwner ? toPublicEmailConfig(store.state.emailConfig) : null,
     emailLogs: isOwner ? store.state.emailLogs : [],
     agentRoom: store.state.agentRoom,
-    invites: isOwner ? store.state.invites : [],
+    invites: isOwner ? store.state.invites.filter((i) => !i.revoked) : [],
   });
 });
 
@@ -803,7 +805,7 @@ const ROOM_AGENTS = [
 
 // --- Team Invites for Shared Agent Room ---
 app.get('/api/invites', (_req, res) => {
-  res.json({ invites: store.state.invites });
+  res.json({ invites: store.state.invites.filter((i) => !i.revoked) });
 });
 
 app.post('/api/invites', async (req, res) => {
@@ -817,15 +819,16 @@ app.post('/api/invites', async (req, res) => {
     return;
   }
 
+  const inviteId = `inv_${crypto.randomBytes(5).toString('hex')}`;
   const invite: RoomInvite = {
-    id: `inv_${crypto.randomBytes(5).toString('hex')}`,
-    token: crypto.randomBytes(12).toString('hex'),
+    id: inviteId,
+    token: createLifetimeInviteToken(inviteId),
     email,
     createdAt: new Date().toISOString(),
   };
 
   store.state.invites.unshift(invite);
-  store.state.invites = store.state.invites.slice(0, 30);
+  store.state.invites = store.state.invites.slice(0, 200);
   await store.saveAsync();
 
   const link = `${origin.replace(/\/$/, '')}/?invite=${invite.token}`;
@@ -852,24 +855,38 @@ app.post('/api/invites', async (req, res) => {
 });
 
 app.delete('/api/invites/:id', async (req, res) => {
-  store.state.invites = store.state.invites.filter((i) => i.id !== req.params.id);
+  const target = store.state.invites.find((i) => i.id === req.params.id);
+  if (target) target.revoked = true;
   await store.saveAsync();
   res.json({ ok: true });
 });
 
 app.get('/api/invites/verify/:token', (req, res) => {
-  const invite = store.state.invites.find((i) => i.token === req.params.token);
-  if (!invite) {
+  const token = req.params.token;
+  const invite = store.state.invites.find((i) => i.token === token);
+  if (invite?.revoked) {
+    res.status(404).json({ error: 'This invite link has been revoked.' });
+    return;
+  }
+  const validLifetime = isValidLifetimeInviteToken(token);
+  if (!invite && !validLifetime) {
     res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
     return;
   }
-  res.json({ ok: true, invite: { id: invite.id, email: invite.email }, agentRoom: store.state.agentRoom });
+  res.json({
+    ok: true,
+    invite: { id: invite?.id ?? token.split('.')[0], email: invite?.email ?? '' },
+    agentRoom: store.state.agentRoom,
+  });
 });
 
 app.get('/api/agent-room', (req, res) => {
   const info = getTokenInfo(extractBearerToken(req));
   const guestToken = typeof req.query.invite === 'string' ? req.query.invite : '';
-  const validGuest = Boolean(guestToken && store.state.invites.some((i) => i.token === guestToken));
+  const matchedInv = guestToken ? store.state.invites.find((i) => i.token === guestToken) : undefined;
+  const validGuest = Boolean(
+    guestToken && !matchedInv?.revoked && (matchedInv || isValidLifetimeInviteToken(guestToken)),
+  );
   if (!info && !validGuest) {
     res.status(401).json({ error: 'Sign-in or valid invite required' });
     return;
@@ -893,11 +910,11 @@ app.post('/api/agent-room/message', async (req, res) => {
       return;
     }
     const inv = store.state.invites.find((i) => i.token === inviteToken);
-    if (!inv) {
+    if (inv?.revoked || (!inv && !isValidLifetimeInviteToken(inviteToken))) {
       res.status(403).json({ error: 'Invite link is no longer valid' });
       return;
     }
-    if (!inv.acceptedBy) {
+    if (inv && !inv.acceptedBy) {
       inv.acceptedBy = senderName;
       inv.acceptedAt = new Date().toISOString();
     }

@@ -76,6 +76,24 @@ export function isValidOwnerToken(token: string | null | undefined): boolean {
   return getTokenRole(token) === 'owner';
 }
 
+export function createLifetimeInviteToken(inviteId: string): string {
+  const payload = `room.${inviteId}`;
+  const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url').slice(0, 16);
+  return `${inviteId}.${sig}`;
+}
+
+export function isValidLifetimeInviteToken(token: string | null | undefined): boolean {
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2 || !parts[0].startsWith('inv_')) return false;
+  const expected = crypto
+    .createHmac('sha256', AUTH_SECRET)
+    .update(`room.${parts[0]}`)
+    .digest('base64url')
+    .slice(0, 16);
+  return safeEqual(parts[1], expected);
+}
+
 export function extractBearerToken(req: Request): string | null {
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith('Bearer ')) return null;

@@ -149,6 +149,7 @@ export interface RoomInvite {
   createdAt: string;
   acceptedBy?: string;
   acceptedAt?: string;
+  revoked?: boolean;
 }
 
 export interface AppState {

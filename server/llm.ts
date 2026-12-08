@@ -123,6 +123,14 @@ export interface ProviderErrorEvent {
   error: string;
 }
 
+function isVisionCapable(p: LlmProvider): boolean {
+  const s = `${p.baseUrl} ${p.model}`.toLowerCase();
+  if (s.includes('generativelanguage.googleapis.com') || s.includes('gemini')) return true;
+  if (s.includes('api.openai.com') || s.includes('gpt-4o') || s.includes('claude')) return true;
+  if (s.includes('vision') || s.includes('llava') || s.includes('openrouter/free')) return true;
+  return false;
+}
+
 export async function generateWithFailover(
   providers: LlmProvider[],
   preferredProviderId: string | null,
@@ -134,12 +142,19 @@ export async function generateWithFailover(
   onProviderError?: (event: ProviderErrorEvent) => void,
 ): Promise<GatewayResult> {
   const enabled = providers.filter((p) => p.enabled).sort((a, b) => a.priority - b.priority);
-  const ordered = preferredProviderId
+  let ordered = preferredProviderId
     ? [
         ...enabled.filter((p) => p.id === preferredProviderId),
         ...enabled.filter((p) => p.id !== preferredProviderId),
       ]
     : enabled;
+
+  // When images are attached, route directly to vision-capable models first to avoid wasted 400 round-trips
+  if (images.length > 0 && !preferredProviderId) {
+    const visionFirst = ordered.filter(isVisionCapable);
+    const rest = ordered.filter((p) => !isVisionCapable(p));
+    ordered = [...visionFirst, ...rest];
+  }
 
   const continuityNote =
     history.length > 0

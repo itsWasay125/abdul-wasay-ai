@@ -100,11 +100,11 @@ async function compressImageFile(file: File): Promise<string> {
     r.onerror = () => reject(new Error('Failed to read image'));
     r.readAsDataURL(file);
   });
-  if (file.size <= 350_000) return rawUrl;
+  if (file.size <= 150_000) return rawUrl;
   return new Promise<string>((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1400;
+      const maxDim = 1024;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
       const canvas = document.createElement('canvas');
       canvas.width = Math.round(img.width * scale);
@@ -112,7 +112,7 @@ async function compressImageFile(file: File): Promise<string> {
       const ctx = canvas.getContext('2d');
       if (!ctx) return resolve(rawUrl);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      resolve(canvas.toDataURL('image/jpeg', 0.82));
+      resolve(canvas.toDataURL('image/jpeg', 0.78));
     };
     img.onerror = () => resolve(rawUrl);
     img.src = rawUrl;
