@@ -316,9 +316,21 @@ app.post('/api/chat', async (req, res) => {
   store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   await store.saveAsync();
 
+  const clientReply = isOwner
+    ? assistantMsg
+    : { ...assistantMsg, providerUsed: undefined, modelUsed: undefined };
+  const clientSession = isOwner
+    ? session
+    : {
+        ...session,
+        messages: session.messages.map((m) =>
+          m.role === 'assistant' ? { ...m, providerUsed: undefined, modelUsed: undefined } : m,
+        ),
+      };
+
   res.json({
-    session,
-    reply: assistantMsg,
+    session: clientSession,
+    reply: clientReply,
     providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
   });
 });
@@ -473,7 +485,7 @@ app.delete('/api/personas/:id', (req, res) => {
 });
 
 // --- Personal Workflows / Automations ---
-app.post('/api/workflows', (req, res) => {
+app.post('/api/workflows', async (req, res) => {
   const name = String(req.body?.name ?? '').trim();
   const description = String(req.body?.description ?? '').trim();
   const promptTemplate = String(req.body?.promptTemplate ?? '').trim();
@@ -501,13 +513,13 @@ app.post('/api/workflows', (req, res) => {
   };
 
   store.state.workflows.unshift(wf);
-  store.save();
+  await store.saveAsync();
   res.status(201).json({ workflow: wf });
 });
 
-app.delete('/api/workflows/:id', (req, res) => {
+app.delete('/api/workflows/:id', async (req, res) => {
   store.state.workflows = store.state.workflows.filter((w) => w.id !== req.params.id);
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 
@@ -564,13 +576,14 @@ app.post('/api/workflows/:id/run', async (req, res) => {
   }
 
   wf.runCount += 1;
-  store.save();
+  await store.saveAsync();
 
+  const isOwner = (res.locals.role as AuthRole) === 'owner';
   res.json({
     workflow: wf,
     output: result.answer,
-    providerUsed: result.providerUsed,
-    modelUsed: result.modelUsed,
+    providerUsed: isOwner ? result.providerUsed : 'Abdul Wasay AI',
+    modelUsed: isOwner ? result.modelUsed : undefined,
     latencyMs: result.latencyMs,
     citations: hits,
     webhookStatus,
@@ -578,7 +591,7 @@ app.post('/api/workflows/:id/run', async (req, res) => {
 });
 
 // --- Free LLM Providers ---
-app.patch('/api/providers/:id', (req, res) => {
+app.patch('/api/providers/:id', async (req, res) => {
   const provider = store.state.providers.find((p) => p.id === req.params.id);
   if (!provider) {
     res.status(404).json({ error: 'Provider not found' });
@@ -602,11 +615,11 @@ app.patch('/api/providers/:id', (req, res) => {
     provider.enabled = req.body.enabled;
   }
 
-  store.save();
+  await store.saveAsync();
   res.json({ provider: toPublicProvider(provider) });
 });
 
-app.post('/api/providers', (req, res) => {
+app.post('/api/providers', async (req, res) => {
   const name = String(req.body?.name ?? '').trim();
   const baseUrl = String(req.body?.baseUrl ?? '').trim();
   const model = String(req.body?.model ?? '').trim();
@@ -636,13 +649,13 @@ app.post('/api/providers', (req, res) => {
   };
 
   store.state.providers.push(provider);
-  store.save();
+  await store.saveAsync();
   res.status(201).json({ provider: toPublicProvider(provider) });
 });
 
-app.delete('/api/providers/:id', (req, res) => {
+app.delete('/api/providers/:id', async (req, res) => {
   store.state.providers = store.state.providers.filter((p) => p.id !== req.params.id);
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 
@@ -661,7 +674,7 @@ app.post('/api/providers/:id/test', async (req, res) => {
       error: result.message,
     });
   }
-  store.save();
+  await store.saveAsync();
   res.json({ ...result, provider: toPublicProvider(provider) });
 });
 
@@ -673,7 +686,7 @@ app.get('/api/email/config', (_req, res) => {
   });
 });
 
-app.patch('/api/email/config', (req, res) => {
+app.patch('/api/email/config', async (req, res) => {
   const cfg = store.state.emailConfig;
   if (req.body?.provider === 'resend' || req.body?.provider === 'smtp') {
     cfg.provider = req.body.provider;
@@ -694,7 +707,7 @@ app.patch('/api/email/config', (req, res) => {
     cfg.alertOnKeyError = req.body.alertOnKeyError;
   }
 
-  store.save();
+  await store.saveAsync();
   res.json({ emailConfig: toPublicEmailConfig(cfg) });
 });
 

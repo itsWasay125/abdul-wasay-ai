@@ -380,6 +380,13 @@ export function App() {
   function handleOwnerLogout() {
     setOwnerToken(null);
     setOwnerAuthed(false);
+    setAuthRole('owner');
+    setAuthUserName('Abdul Wasay');
+    setSessions([]);
+    setMemberSessions([]);
+    setProviders([]);
+    setEmailLogs([]);
+    setInvites([]);
     setActiveSessionId(null);
     setView('chat');
   }
@@ -529,7 +536,7 @@ export function App() {
 
   async function sendMessage(text: string) {
     const trimmed = text.trim();
-    if ((!trimmed && attachedImages.length === 0) || sending || uploadingFile) return;
+    if ((!trimmed && attachedImages.length === 0) || sending || uploadingFile || viewingMemberChat) return;
     setError(null);
     const imagesToSend = [...attachedImages];
     const filesToSend = [...attachedFiles];
