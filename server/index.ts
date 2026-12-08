@@ -5,11 +5,13 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
-  createOwnerToken,
+  createAuthToken,
   extractBearerToken,
-  isValidOwnerToken,
+  getTokenRole,
+  requireAuth,
   requireOwner,
-  verifyOwnerPassword,
+  verifyPassword,
+  type AuthRole,
 } from './auth.js';
 import { isValidEmail, sendEmailMessage, toPublicEmailConfig } from './email.js';
 import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
@@ -103,21 +105,23 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, app: 'Abdul Wasay AI' });
 });
 
-// --- Owner Authentication (protects API keys, private chats, email & invites on Vercel) ---
+// --- Role-Based Authentication (Owner = full admin; Member = chatbot only, keys & email hidden) ---
 app.get('/api/auth/status', (req, res) => {
-  res.json({ authenticated: isValidOwnerToken(extractBearerToken(req)) });
+  const role = getTokenRole(extractBearerToken(req));
+  res.json({ authenticated: Boolean(role), role });
 });
 
 app.post('/api/auth/login', (req, res) => {
   const password = String(req.body?.password ?? '');
-  if (!verifyOwnerPassword(password)) {
-    res.status(401).json({ error: 'Incorrect owner password' });
+  const role = verifyPassword(password);
+  if (!role) {
+    res.status(401).json({ error: 'Incorrect password' });
     return;
   }
-  res.json({ token: createOwnerToken() });
+  res.json({ token: createAuthToken(role), role });
 });
 
-// Enforce Owner Auth on all /api/* routes except public auth + guest invite room routes
+// Enforce Auth on all /api/* routes (Owner-only routes return 403 for members)
 app.use('/api', (req, res, next) => {
   const p = req.path;
   if (
@@ -125,26 +129,46 @@ app.use('/api', (req, res, next) => {
     p === '/auth/login' ||
     p === '/auth/status' ||
     p.startsWith('/invites/verify/') ||
-    p === '/agent-room' ||
+    (p === '/agent-room' && req.method === 'GET') ||
     p === '/agent-room/message'
   ) {
     next();
     return;
   }
-  requireOwner(req, res, next);
+
+  const isOwnerOnly =
+    p.startsWith('/providers') ||
+    p.startsWith('/email') ||
+    p.startsWith('/invites') ||
+    (p === '/agent-room' && req.method === 'DELETE') ||
+    (p.startsWith('/documents/') && req.method === 'DELETE') ||
+    p.startsWith('/personas') ||
+    (p === '/workflows' && req.method === 'POST') ||
+    (p.startsWith('/workflows/') && req.method === 'DELETE');
+
+  if (isOwnerOnly) {
+    requireOwner(req, res, next);
+    return;
+  }
+  requireAuth(req, res, next);
 });
 
 app.get('/api/bootstrap', (_req, res) => {
+  const role = (res.locals.role as AuthRole) || 'member';
+  const isOwner = role === 'owner';
   res.json({
-    sessions: store.state.sessions,
+    role,
+    sessions: isOwner
+      ? store.state.sessions.filter((s) => s.ownerRole !== 'member')
+      : store.state.sessions.filter((s) => s.ownerRole === 'member'),
     documents: store.state.documents,
     personas: store.state.personas,
     workflows: store.state.workflows,
-    providers: store.state.providers.map(toPublicProvider),
-    emailConfig: toPublicEmailConfig(store.state.emailConfig),
-    emailLogs: store.state.emailLogs,
+    providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
+    emailConfig: isOwner ? toPublicEmailConfig(store.state.emailConfig) : null,
+    emailLogs: isOwner ? store.state.emailLogs : [],
     agentRoom: store.state.agentRoom,
-    invites: store.state.invites,
+    invites: isOwner ? store.state.invites : [],
   });
 });
 
@@ -172,13 +196,17 @@ app.post('/api/chat', async (req, res) => {
     return;
   }
 
+  const role = (res.locals.role as AuthRole) || 'member';
+  const isOwner = role === 'owner';
   const sessionId = req.body?.sessionId ? String(req.body.sessionId) : null;
   const personaId = String(req.body?.personaId ?? 'persona-general');
   const useRag = req.body?.useRag !== false;
-  const providerId = req.body?.providerId ? String(req.body.providerId) : null;
+  const providerId = isOwner && req.body?.providerId ? String(req.body.providerId) : null;
 
   let session: ChatSession | undefined = sessionId
-    ? store.state.sessions.find((s) => s.id === sessionId)
+    ? store.state.sessions.find(
+        (s) => s.id === sessionId && (isOwner ? s.ownerRole !== 'member' : s.ownerRole === 'member'),
+      )
     : undefined;
 
   if (!session) {
@@ -189,6 +217,7 @@ app.post('/api/chat', async (req, res) => {
       useRag,
       messages: [],
       updatedAt: new Date().toISOString(),
+      ownerRole: role,
     };
     store.state.sessions.unshift(session);
   } else {
@@ -240,11 +269,20 @@ app.post('/api/chat', async (req, res) => {
   store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   store.save();
 
-  res.json({ session, reply: assistantMsg, providers: store.state.providers.map(toPublicProvider) });
+  res.json({
+    session,
+    reply: assistantMsg,
+    providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
+  });
 });
 
 app.delete('/api/sessions/:id', (req, res) => {
-  store.state.sessions = store.state.sessions.filter((s) => s.id !== req.params.id);
+  const isOwner = (res.locals.role as AuthRole) === 'owner';
+  store.state.sessions = store.state.sessions.filter((s) => {
+    if (s.id !== req.params.id) return true;
+    // Members cannot delete owner sessions
+    return !isOwner && s.ownerRole !== 'member';
+  });
   store.save();
   res.json({ ok: true });
 });
@@ -768,11 +806,11 @@ app.get('/api/invites/verify/:token', (req, res) => {
 });
 
 app.get('/api/agent-room', (req, res) => {
-  const isOwner = isValidOwnerToken(extractBearerToken(req));
+  const role = getTokenRole(extractBearerToken(req));
   const guestToken = typeof req.query.invite === 'string' ? req.query.invite : '';
   const validGuest = Boolean(guestToken && store.state.invites.some((i) => i.token === guestToken));
-  if (!isOwner && !validGuest) {
-    res.status(401).json({ error: 'Owner sign-in or valid invite required' });
+  if (!role && !validGuest) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
     return;
   }
   res.json({ agentRoom: store.state.agentRoom });
@@ -782,12 +820,15 @@ app.post('/api/agent-room/message', async (req, res) => {
   const message = String(req.body?.message ?? '').trim();
   const useRag = req.body?.useRag !== false;
   const inviteToken = req.body?.inviteToken ? String(req.body.inviteToken) : null;
-  const isOwner = isValidOwnerToken(extractBearerToken(req));
-  const senderName = String(req.body?.senderName ?? 'Abdul Wasay').trim().slice(0, 40) || 'Abdul Wasay';
+  const role = getTokenRole(extractBearerToken(req));
+  const senderName =
+    String(req.body?.senderName ?? (role === 'member' ? 'Member' : 'Abdul Wasay'))
+      .trim()
+      .slice(0, 40) || 'Member';
 
-  if (!isOwner) {
+  if (!role) {
     if (!inviteToken) {
-      res.status(401).json({ error: 'Owner sign-in or valid invite required' });
+      res.status(401).json({ error: 'Sign-in or valid invite required' });
       return;
     }
     const inv = store.state.invites.find((i) => i.token === inviteToken);

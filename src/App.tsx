@@ -123,6 +123,7 @@ export function App() {
   const [view, setView] = useState<ViewId>('chat');
   const [loading, setLoading] = useState(true);
   const [ownerAuthed, setOwnerAuthed] = useState(false);
+  const [authRole, setAuthRole] = useState<'owner' | 'member'>('owner');
   const [ownerPass, setOwnerPass] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
@@ -189,6 +190,7 @@ export function App() {
   const isEmptyChat = displayedMessages.length === 0;
   const logoSrc = theme === 'dark' ? '/aw-ai-logo-dark.svg' : '/aw-ai-logo-light.svg';
 
+  const isOwner = authRole === 'owner';
   const hasLiveProvider = providers.some(
     (p) =>
       p.enabled &&
@@ -202,11 +204,13 @@ export function App() {
 
   const loadBootstrap = useCallback(async () => {
     const res = await apiRequest<BootstrapResponse>('/api/bootstrap');
+    const role = res.role === 'member' ? 'member' : 'owner';
+    setAuthRole(role);
     setSessions(res.sessions);
     setDocuments(res.documents);
     setPersonas(res.personas);
     setWorkflows(res.workflows);
-    setProviders(res.providers);
+    setProviders(res.providers ?? []);
     if (res.emailConfig) setEmailConfig(res.emailConfig);
     if (res.emailLogs) setEmailLogs(res.emailLogs);
     if (res.agentRoom) setAgentRoom(res.agentRoom);
@@ -585,19 +589,21 @@ export function App() {
               {listening ? <MicOff className="w-[18px] h-[18px]" /> : <Mic className="w-[18px] h-[18px]" />}
             </button>
 
-            <select
-              aria-label="LLM Model"
-              value={selectedProviderId}
-              onChange={(e) => setSelectedProviderId(e.target.value)}
-              className="h-9 px-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] focus:outline-none cursor-pointer max-w-[190px]"
-            >
-              <option value="">Auto Failover</option>
-              {providers.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+            {isOwner ? (
+              <select
+                aria-label="LLM Model"
+                value={selectedProviderId}
+                onChange={(e) => setSelectedProviderId(e.target.value)}
+                className="h-9 px-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] focus:outline-none cursor-pointer max-w-[190px]"
+              >
+                <option value="">Auto Failover</option>
+                {providers.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            ) : null}
 
             <select
               aria-label="AI Mode"
@@ -731,9 +737,9 @@ export function App() {
             </button>
           </div>
           <div>
-            <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Owner Sign In</h1>
+            <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Sign In</h1>
             <p className="text-[15px] text-[var(--muted)] mt-1">
-              Enter your owner password to unlock Abdul Wasay AI, your API keys, and email controls.
+              Enter your owner or member password to access Abdul Wasay AI.
             </p>
           </div>
           <div className="space-y-3">
@@ -743,7 +749,7 @@ export function App() {
               autoFocus
               value={ownerPass}
               onChange={(e) => setOwnerPass(e.target.value)}
-              placeholder="Owner password"
+              placeholder="Access password"
               className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
             />
             {authError ? (
@@ -899,25 +905,27 @@ export function App() {
             <span className="text-[13px] font-mono tabular-nums">3</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setView('email')}
-            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
-              view === 'email'
-                ? 'bg-[var(--surface-2)] text-[var(--text)]'
-                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
-            }`}
-          >
-            <span className="flex items-center gap-3">
-              <Mail className="w-[18px] h-[18px]" strokeWidth={1.75} />
-              <span>AI Email</span>
-            </span>
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                emailConfig.hasCredentials ? 'bg-emerald-500' : 'bg-amber-500'
+          {isOwner ? (
+            <button
+              type="button"
+              onClick={() => setView('email')}
+              className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+                view === 'email'
+                  ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                  : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
               }`}
-            />
-          </button>
+            >
+              <span className="flex items-center gap-3">
+                <Mail className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <span>AI Email</span>
+              </span>
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  emailConfig.hasCredentials ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+            </button>
+          ) : null}
 
           <button
             type="button"
@@ -951,25 +959,27 @@ export function App() {
             <span className="text-[13px] font-mono tabular-nums">{workflows.length}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setView('models')}
-            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
-              view === 'models'
-                ? 'bg-[var(--surface-2)] text-[var(--text)]'
-                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
-            }`}
-          >
-            <span className="flex items-center gap-3">
-              <Cpu className="w-[18px] h-[18px]" strokeWidth={1.75} />
-              <span>Models & API Keys</span>
-            </span>
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                hasLiveProvider ? 'bg-emerald-500' : 'bg-amber-500'
+          {isOwner ? (
+            <button
+              type="button"
+              onClick={() => setView('models')}
+              className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+                view === 'models'
+                  ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                  : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
               }`}
-            />
-          </button>
+            >
+              <span className="flex items-center gap-3">
+                <Cpu className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <span>Models & API Keys</span>
+              </span>
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  hasLiveProvider ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
+            </button>
+          ) : null}
         </div>
       </aside>
 
@@ -980,12 +990,13 @@ export function App() {
             messages={agentRoom}
             docCount={documents.length}
             invites={invites}
+            isOwner={isOwner}
             onMessagesChange={setAgentRoom}
             onInvitesChange={setInvites}
           />
         ) : null}
 
-        {view === 'email' ? (
+        {isOwner && view === 'email' ? (
           <div className="flex-1 overflow-y-auto">
             <EmailView
               config={emailConfig}
@@ -1008,7 +1019,7 @@ export function App() {
           </div>
         ) : null}
 
-        {view === 'models' ? (
+        {isOwner && view === 'models' ? (
           <div className="flex-1 overflow-y-auto">
             <ModelsView providers={providers} onProvidersChange={setProviders} />
           </div>

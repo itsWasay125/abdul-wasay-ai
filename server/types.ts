@@ -90,6 +90,7 @@ export interface ChatSession {
   useRag: boolean;
   messages: ChatMessage[];
   updatedAt: string;
+  ownerRole?: 'owner' | 'member';
 }
 
 export interface EmailConfig {

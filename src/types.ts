@@ -126,12 +126,13 @@ export interface RoomInvite {
 }
 
 export interface BootstrapResponse {
+  role?: 'owner' | 'member';
   sessions: ChatSession[];
   documents: KnowledgeDocument[];
   personas: Persona[];
   workflows: PersonalWorkflow[];
   providers: PublicLlmProvider[];
-  emailConfig: PublicEmailConfig;
+  emailConfig: PublicEmailConfig | null;
   emailLogs: EmailLog[];
   agentRoom: AgentRoomMessage[];
   invites: RoomInvite[];

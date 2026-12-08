@@ -9,6 +9,7 @@ interface AgentRoomViewProps {
   messages: AgentRoomMessage[];
   docCount: number;
   invites?: RoomInvite[];
+  isOwner?: boolean;
   guestMode?: { token: string; name: string };
   onMessagesChange: (msgs: AgentRoomMessage[]) => void;
   onInvitesChange?: (invites: RoomInvite[]) => void;
@@ -20,6 +21,7 @@ export function AgentRoomView({
   messages,
   docCount,
   invites = [],
+  isOwner = true,
   guestMode,
   onMessagesChange,
   onInvitesChange,
@@ -37,7 +39,7 @@ export function AgentRoomView({
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const currentName = guestMode ? guestMode.name : 'Abdul Wasay';
+  const currentName = guestMode ? guestMode.name : isOwner ? 'Abdul Wasay' : 'Member';
 
   // Live 2.5s sync so owner and invited teammates see messages in real time
   useEffect(() => {
@@ -160,7 +162,7 @@ export function AgentRoomView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!guestMode ? (
+          {!guestMode && isOwner ? (
             <button
               type="button"
               onClick={() => setShowInvite((v) => !v)}
@@ -184,7 +186,7 @@ export function AgentRoomView({
             <span>RAG ({docCount})</span>
           </button>
 
-          {!guestMode && messages.length > 0 ? (
+          {!guestMode && isOwner && messages.length > 0 ? (
             <button
               type="button"
               onClick={() => void handleClear()}
