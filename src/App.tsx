@@ -161,6 +161,37 @@ function mergeSessions(serverList: ChatSession[], localList: ChatSession[]): Cha
   return Array.from(map.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
+// Time-of-day greeting using the user's own browser timezone (works accurately in every country/region)
+function getLocalGreeting(rawName: string): { headline: string; subtitle: string } {
+  const hour = new Date().getHours();
+  const name = rawName.trim();
+  const hasRealName = Boolean(name && name.toLowerCase() !== 'member');
+  const suffix = hasRealName ? `, ${name}` : '';
+
+  if (hour >= 5 && hour < 12) {
+    return {
+      headline: `Good morning${suffix}`,
+      subtitle: 'Ready for the day — ask anything, drop a PDF/image, or speak below.',
+    };
+  }
+  if (hour >= 12 && hour < 17) {
+    return {
+      headline: `Good afternoon${suffix}`,
+      subtitle: 'What are we working on — ask anything, drop a PDF/image, or speak below.',
+    };
+  }
+  if (hour >= 17 && hour < 22) {
+    return {
+      headline: `Good evening${suffix}`,
+      subtitle: 'Have a question — ask anything, drop a PDF/image, or speak below.',
+    };
+  }
+  return {
+    headline: `Good night${suffix}`,
+    subtitle: 'Up late — ask anything, drop a PDF/image, or speak below.',
+  };
+}
+
 const QUICK_ACTIONS = [
   { icon: Code2, label: 'Generate Code', prompt: 'Write a clean TypeScript React component with Tailwind CSS for a modern pricing table.' },
   { icon: Rocket, label: 'Launch App', prompt: 'Give me a step-by-step architecture and launch checklist for an AI SaaS MVP.' },
@@ -258,6 +289,7 @@ export function App() {
   const logoSrc = theme === 'dark' ? '/aw-ai-logo-dark.svg' : '/aw-ai-logo-light.svg';
 
   const isOwner = authRole === 'owner';
+  const greeting = getLocalGreeting(authUserName);
   const hasLiveProvider = providers.some(
     (p) =>
       p.enabled &&
@@ -1258,11 +1290,11 @@ export function App() {
                   alt="AW AI"
                   className="h-20 w-auto rounded-2xl border border-[var(--border-strong)] shadow-lg mb-5"
                 />
-                <h1 className="text-[38px] sm:text-[42px] font-semibold text-[var(--text)] tracking-[-0.03em] text-center">
-                  Abdul Wasay AI
+                <h1 className="text-[36px] sm:text-[42px] font-semibold text-[var(--text)] tracking-[-0.03em] text-center">
+                  {greeting.headline}
                 </h1>
                 <p className="mt-2 text-[17px] text-[var(--muted)] text-center mb-8">
-                  Build something amazing — ask anything, drop a PDF/image, or speak below.
+                  {greeting.subtitle}
                 </p>
 
                 {error ? (
