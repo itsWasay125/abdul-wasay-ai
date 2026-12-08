@@ -182,10 +182,13 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [ownerAuthed, setOwnerAuthed] = useState(false);
   const [authRole, setAuthRole] = useState<'owner' | 'member'>('owner');
+  const [authUserName, setAuthUserName] = useState('Abdul Wasay');
+  const [loginName, setLoginName] = useState('');
   const [ownerPass, setOwnerPass] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  const [memberSessions, setMemberSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -241,7 +244,13 @@ export function App() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ??
+    memberSessions.find((s) => s.id === activeSessionId) ??
+    null;
+  const viewingMemberChat = Boolean(
+    activeSession && authRole === 'owner' && activeSession.ownerRole === 'member',
+  );
   const displayedMessages = pendingUserMsg
     ? [...(activeSession?.messages ?? []), pendingUserMsg]
     : (activeSession?.messages ?? []);
@@ -263,10 +272,15 @@ export function App() {
   const loadBootstrap = useCallback(async () => {
     const res = await apiRequest<BootstrapResponse>('/api/bootstrap');
     const role = res.role === 'member' ? 'member' : 'owner';
+    const userName = res.userName || (role === 'owner' ? 'Abdul Wasay' : 'Member');
     setAuthRole(role);
-    const merged = mergeSessions(res.sessions, loadSavedSessions(role));
+    setAuthUserName(userName);
+    const merged = res.cloudDb
+      ? res.sessions
+      : mergeSessions(res.sessions, loadSavedSessions(role));
     setSessions(merged);
     saveSessionsLocal(role, merged);
+    setMemberSessions(res.memberSessions ?? []);
     setDocuments(res.documents);
     setPersonas(res.personas);
     setWorkflows(res.workflows);
@@ -312,12 +326,16 @@ export function App() {
     setSigningIn(true);
     setAuthError(null);
     try {
-      const res = await apiRequest<{ token: string }>('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ password: ownerPass }),
-      });
+      const res = await apiRequest<{ token: string; role: 'owner' | 'member'; userName: string }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ password: ownerPass, name: loginName.trim() }),
+        },
+      );
       setOwnerToken(res.token);
       setOwnerPass('');
+      setLoginName('');
       await loadBootstrap();
       setOwnerAuthed(true);
     } catch (err) {
@@ -568,6 +586,7 @@ export function App() {
         saveSessionsLocal(authRole, next);
         return next;
       });
+      setMemberSessions((prev) => prev.filter((s) => s.id !== id));
       if (activeSessionId === id) setActiveSessionId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Delete failed');
@@ -854,6 +873,13 @@ export function App() {
           </div>
           <div className="space-y-3">
             <input
+              type="text"
+              value={loginName}
+              onChange={(e) => setLoginName(e.target.value)}
+              placeholder="Your name (members)"
+              className="w-full h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <input
               type="password"
               required
               autoFocus
@@ -1009,6 +1035,53 @@ export function App() {
               );
             })
           )}
+
+          {isOwner && memberSessions.length > 0 ? (
+            <div className="pt-4 space-y-1">
+              <div className="px-3 py-1.5 text-[13px] font-medium text-[var(--muted)] flex items-center justify-between">
+                <span>Member chats</span>
+                <span className="font-mono text-[12px] tabular-nums">{memberSessions.length}</span>
+              </div>
+              {memberSessions.map((s) => {
+                const selected = view === 'chat' && s.id === activeSessionId;
+                return (
+                  <div
+                    key={s.id}
+                    onClick={() => {
+                      setActiveSessionId(s.id);
+                      setView('chat');
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`group flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[14px] transition-colors cursor-pointer ${
+                      selected
+                        ? 'bg-[var(--surface-2)] text-[var(--text)] font-medium border border-[var(--border-strong)]'
+                        : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)] border border-transparent'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--text)] shrink-0">
+                          {s.memberName || 'Member'}
+                        </span>
+                        <span className="truncate">{s.title}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Delete member chat"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteSession(s.id);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
 
         {/* Workspace Navigation */}
@@ -1139,6 +1212,7 @@ export function App() {
               docCount={documents.length}
               invites={invites}
               isOwner={isOwner}
+              currentUserName={authUserName}
               onMessagesChange={setAgentRoom}
               onInvitesChange={setInvites}
             />
@@ -1365,7 +1439,22 @@ export function App() {
               </div>
 
               <div className="px-6 py-4 border-t border-[var(--border)] bg-[var(--bg)] shrink-0">
-                {composerBox}
+                {viewingMemberChat ? (
+                  <div className="max-w-[820px] mx-auto flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[14px] text-[var(--muted)]">
+                    <span>
+                      Viewing <strong className="text-[var(--text)]">{activeSession?.memberName || 'Member'}</strong>’s saved conversation (read-only)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSessionId(null)}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium cursor-pointer"
+                    >
+                      New chat
+                    </button>
+                  </div>
+                ) : (
+                  composerBox
+                )}
               </div>
             </div>
           )

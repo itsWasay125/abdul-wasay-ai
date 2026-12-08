@@ -3,6 +3,11 @@ import type { NextFunction, Request, Response } from 'express';
 
 export type AuthRole = 'owner' | 'member';
 
+export interface AuthInfo {
+  role: AuthRole;
+  name: string;
+}
+
 const OWNER_PASSWORD = process.env.OWNER_PASSWORD || 'wasay123';
 const MEMBER_PASSWORD = (process.env.MEMBER_PASSWORD || '').trim();
 const AUTH_SECRET =
@@ -24,23 +29,47 @@ export function verifyPassword(candidate: string): AuthRole | null {
   return null;
 }
 
-export function createAuthToken(role: AuthRole): string {
+export function createAuthToken(role: AuthRole, rawName?: string): string {
   const exp = Date.now() + TOKEN_TTL_MS;
-  const payload = `${role}.${exp}`;
+  const cleanName =
+    role === 'owner'
+      ? 'Abdul Wasay'
+      : (rawName || '').trim().slice(0, 32) || 'Member';
+  const encodedName = Buffer.from(cleanName, 'utf8').toString('base64url');
+  const payload = `${role}.${exp}.${encodedName}`;
   const sig = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
-export function getTokenRole(token: string | null | undefined): AuthRole | null {
+export function getTokenInfo(token: string | null | undefined): AuthInfo | null {
   if (!token) return null;
   const parts = token.split('.');
-  if (parts.length !== 3 || (parts[0] !== 'owner' && parts[0] !== 'member')) return null;
+  // Support both new 4-part (role.exp.name.sig) and legacy 3-part (role.exp.sig) tokens
+  if (parts.length !== 3 && parts.length !== 4) return null;
+  const role = parts[0];
+  if (role !== 'owner' && role !== 'member') return null;
   const exp = Number(parts[1]);
   if (!Number.isFinite(exp) || Date.now() > exp) return null;
-  const payload = `${parts[0]}.${parts[1]}`;
+
+  const sig = parts[parts.length - 1];
+  const payload = parts.slice(0, -1).join('.');
   const expected = crypto.createHmac('sha256', AUTH_SECRET).update(payload).digest('base64url');
-  if (!safeEqual(parts[2], expected)) return null;
-  return parts[0];
+  if (!safeEqual(sig, expected)) return null;
+
+  let name = role === 'owner' ? 'Abdul Wasay' : 'Member';
+  if (parts.length === 4 && parts[2]) {
+    try {
+      const decoded = Buffer.from(parts[2], 'base64url').toString('utf8').trim();
+      if (decoded) name = decoded.slice(0, 32);
+    } catch {
+      // keep default
+    }
+  }
+  return { role, name };
+}
+
+export function getTokenRole(token: string | null | undefined): AuthRole | null {
+  return getTokenInfo(token)?.role ?? null;
 }
 
 export function isValidOwnerToken(token: string | null | undefined): boolean {
@@ -54,25 +83,27 @@ export function extractBearerToken(req: Request): string | null {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const role = getTokenRole(extractBearerToken(req));
-  if (!role) {
+  const info = getTokenInfo(extractBearerToken(req));
+  if (!info) {
     res.status(401).json({ error: 'Sign-in required' });
     return;
   }
-  res.locals.role = role;
+  res.locals.role = info.role;
+  res.locals.userName = info.name;
   next();
 }
 
 export function requireOwner(req: Request, res: Response, next: NextFunction): void {
-  const role = getTokenRole(extractBearerToken(req));
-  if (!role) {
+  const info = getTokenInfo(extractBearerToken(req));
+  if (!info) {
     res.status(401).json({ error: 'Owner sign-in required' });
     return;
   }
-  if (role !== 'owner') {
+  if (info.role !== 'owner') {
     res.status(403).json({ error: 'Owner access required' });
     return;
   }
-  res.locals.role = role;
+  res.locals.role = info.role;
+  res.locals.userName = info.name;
   next();
 }

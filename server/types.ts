@@ -91,6 +91,7 @@ export interface ChatSession {
   messages: ChatMessage[];
   updatedAt: string;
   ownerRole?: 'owner' | 'member';
+  memberName?: string;
 }
 
 export interface EmailConfig {

@@ -7,7 +7,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import {
   createAuthToken,
   extractBearerToken,
-  getTokenRole,
+  getTokenInfo,
   requireAuth,
   requireOwner,
   verifyPassword,
@@ -107,18 +107,28 @@ app.get('/api/health', (_req, res) => {
 
 // --- Role-Based Authentication (Owner = full admin; Member = chatbot only, keys & email hidden) ---
 app.get('/api/auth/status', (req, res) => {
-  const role = getTokenRole(extractBearerToken(req));
-  res.json({ authenticated: Boolean(role), role });
+  const info = getTokenInfo(extractBearerToken(req));
+  res.json({ authenticated: Boolean(info), role: info?.role ?? null, userName: info?.name ?? null });
 });
 
 app.post('/api/auth/login', (req, res) => {
   const password = String(req.body?.password ?? '');
+  const rawName = String(req.body?.name ?? '').trim().slice(0, 32);
   const role = verifyPassword(password);
   if (!role) {
     res.status(401).json({ error: 'Incorrect password' });
     return;
   }
-  res.json({ token: createAuthToken(role), role });
+  const userName = role === 'owner' ? 'Abdul Wasay' : rawName || 'Member';
+  res.json({ token: createAuthToken(role, userName), role, userName });
+});
+
+// Sync latest shared state from Upstash Redis / Vercel KV on every API call
+app.use('/api', async (req, _res, next) => {
+  if (req.path !== '/health' && req.path !== '/auth/login' && req.path !== '/auth/status') {
+    await store.syncFromCloud();
+  }
+  next();
 });
 
 // Enforce Auth on all /api/* routes (Owner-only routes return 403 for members)
@@ -155,12 +165,20 @@ app.use('/api', (req, res, next) => {
 
 app.get('/api/bootstrap', (_req, res) => {
   const role = (res.locals.role as AuthRole) || 'member';
+  const userName = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
   const isOwner = role === 'owner';
   res.json({
     role,
+    userName,
+    cloudDb: store.hasCloudDb,
     sessions: isOwner
       ? store.state.sessions.filter((s) => s.ownerRole !== 'member')
-      : store.state.sessions.filter((s) => s.ownerRole === 'member'),
+      : store.state.sessions.filter(
+          (s) => s.ownerRole === 'member' && (s.memberName || 'Member') === userName,
+        ),
+    memberSessions: isOwner
+      ? store.state.sessions.filter((s) => s.ownerRole === 'member')
+      : [],
     documents: store.state.documents,
     personas: store.state.personas,
     workflows: store.state.workflows,
@@ -197,6 +215,7 @@ app.post('/api/chat', async (req, res) => {
   }
 
   const role = (res.locals.role as AuthRole) || 'member';
+  const userName = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
   const isOwner = role === 'owner';
   const sessionId = req.body?.sessionId ? String(req.body.sessionId) : null;
   const personaId = String(req.body?.personaId ?? 'persona-general');
@@ -224,7 +243,11 @@ app.post('/api/chat', async (req, res) => {
 
   let session: ChatSession | undefined = sessionId
     ? store.state.sessions.find(
-        (s) => s.id === sessionId && (isOwner ? s.ownerRole !== 'member' : s.ownerRole === 'member'),
+        (s) =>
+          s.id === sessionId &&
+          (isOwner
+            ? s.ownerRole !== 'member'
+            : s.ownerRole === 'member' && (s.memberName || 'Member') === userName),
       )
     : undefined;
 
@@ -238,6 +261,7 @@ app.post('/api/chat', async (req, res) => {
       messages: [...clientHistory],
       updatedAt: new Date().toISOString(),
       ownerRole: role,
+      memberName: isOwner ? undefined : userName,
     };
     store.state.sessions.unshift(session);
   } else {
@@ -290,7 +314,7 @@ app.post('/api/chat', async (req, res) => {
   session.messages.push(assistantMsg);
   session.updatedAt = new Date().toISOString();
   store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  store.save();
+  await store.saveAsync();
 
   res.json({
     session,
@@ -299,19 +323,20 @@ app.post('/api/chat', async (req, res) => {
   });
 });
 
-app.delete('/api/sessions/:id', (req, res) => {
+app.delete('/api/sessions/:id', async (req, res) => {
   const isOwner = (res.locals.role as AuthRole) === 'owner';
+  const userName = (res.locals.userName as string) || 'Member';
   store.state.sessions = store.state.sessions.filter((s) => {
     if (s.id !== req.params.id) return true;
-    // Members cannot delete owner sessions
-    return !isOwner && s.ownerRole !== 'member';
+    // Members can only delete their own sessions
+    return !isOwner && (s.ownerRole !== 'member' || (s.memberName || 'Member') !== userName);
   });
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 
 // --- Personal RAG Files ---
-app.post('/api/documents', (req, res) => {
+app.post('/api/documents', async (req, res) => {
   const title = String(req.body?.title ?? '').trim();
   const content = String(req.body?.content ?? '').trim();
   const tag = String(req.body?.tag ?? 'Notes').trim() || 'Notes';
@@ -339,7 +364,7 @@ app.post('/api/documents', (req, res) => {
 
   store.state.documents.unshift(doc);
   store.state.chunks.push(...chunks);
-  store.save();
+  await store.saveAsync();
 
   res.status(201).json({ document: doc });
 });
@@ -386,7 +411,7 @@ app.post('/api/documents/pdf', async (req, res) => {
 
     store.state.documents.unshift(doc);
     store.state.chunks.push(...chunks);
-    store.save();
+    await store.saveAsync();
     res.status(201).json({ document: doc });
   } catch (err) {
     res.status(400).json({
@@ -397,10 +422,10 @@ app.post('/api/documents/pdf', async (req, res) => {
   }
 });
 
-app.delete('/api/documents/:id', (req, res) => {
+app.delete('/api/documents/:id', async (req, res) => {
   store.state.documents = store.state.documents.filter((d) => d.id !== req.params.id);
   store.state.chunks = store.state.chunks.filter((c) => c.documentId !== req.params.id);
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 
@@ -732,7 +757,7 @@ app.post('/api/email/send', async (req, res) => {
 
   store.state.emailLogs.unshift(log);
   store.state.emailLogs = store.state.emailLogs.slice(0, 50);
-  store.save();
+  await store.saveAsync();
 
   if (!sent.ok) {
     res.status(400).json({ error: sent.error || 'Email send failed', log });
@@ -788,7 +813,7 @@ app.post('/api/invites', async (req, res) => {
 
   store.state.invites.unshift(invite);
   store.state.invites = store.state.invites.slice(0, 30);
-  store.save();
+  await store.saveAsync();
 
   const link = `${origin.replace(/\/$/, '')}/?invite=${invite.token}`;
   let emailStatus: string | null = null;
@@ -813,9 +838,9 @@ app.post('/api/invites', async (req, res) => {
   res.status(201).json({ invite, link, emailStatus });
 });
 
-app.delete('/api/invites/:id', (req, res) => {
+app.delete('/api/invites/:id', async (req, res) => {
   store.state.invites = store.state.invites.filter((i) => i.id !== req.params.id);
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 
@@ -829,10 +854,10 @@ app.get('/api/invites/verify/:token', (req, res) => {
 });
 
 app.get('/api/agent-room', (req, res) => {
-  const role = getTokenRole(extractBearerToken(req));
+  const info = getTokenInfo(extractBearerToken(req));
   const guestToken = typeof req.query.invite === 'string' ? req.query.invite : '';
   const validGuest = Boolean(guestToken && store.state.invites.some((i) => i.token === guestToken));
-  if (!role && !validGuest) {
+  if (!info && !validGuest) {
     res.status(401).json({ error: 'Sign-in or valid invite required' });
     return;
   }
@@ -843,13 +868,13 @@ app.post('/api/agent-room/message', async (req, res) => {
   const message = String(req.body?.message ?? '').trim();
   const useRag = req.body?.useRag !== false;
   const inviteToken = req.body?.inviteToken ? String(req.body.inviteToken) : null;
-  const role = getTokenRole(extractBearerToken(req));
+  const info = getTokenInfo(extractBearerToken(req));
   const senderName =
-    String(req.body?.senderName ?? (role === 'member' ? 'Member' : 'Abdul Wasay'))
+    String(req.body?.senderName ?? info?.name ?? 'Member')
       .trim()
       .slice(0, 40) || 'Member';
 
-  if (!role) {
+  if (!info) {
     if (!inviteToken) {
       res.status(401).json({ error: 'Sign-in or valid invite required' });
       return;
@@ -920,14 +945,14 @@ app.post('/api/agent-room/message', async (req, res) => {
   }
 
   store.state.agentRoom = store.state.agentRoom.slice(-60);
-  store.save();
+  await store.saveAsync();
 
   res.json({ userMessage: userEntry, replies: newReplies, agentRoom: store.state.agentRoom });
 });
 
-app.delete('/api/agent-room', (_req, res) => {
+app.delete('/api/agent-room', async (_req, res) => {
   store.state.agentRoom = [];
-  store.save();
+  await store.saveAsync();
   res.json({ ok: true });
 });
 

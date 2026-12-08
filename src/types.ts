@@ -78,6 +78,8 @@ export interface ChatSession {
   useRag: boolean;
   messages: ChatMessage[];
   updatedAt: string;
+  ownerRole?: 'owner' | 'member';
+  memberName?: string;
 }
 
 export interface PublicEmailConfig {
@@ -127,7 +129,10 @@ export interface RoomInvite {
 
 export interface BootstrapResponse {
   role?: 'owner' | 'member';
+  userName?: string;
+  cloudDb?: boolean;
   sessions: ChatSession[];
+  memberSessions?: ChatSession[];
   documents: KnowledgeDocument[];
   personas: Persona[];
   workflows: PersonalWorkflow[];

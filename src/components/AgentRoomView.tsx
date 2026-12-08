@@ -10,6 +10,7 @@ interface AgentRoomViewProps {
   docCount: number;
   invites?: RoomInvite[];
   isOwner?: boolean;
+  currentUserName?: string;
   guestMode?: { token: string; name: string };
   onMessagesChange: (msgs: AgentRoomMessage[]) => void;
   onInvitesChange?: (invites: RoomInvite[]) => void;
@@ -22,6 +23,7 @@ export function AgentRoomView({
   docCount,
   invites = [],
   isOwner = true,
+  currentUserName,
   guestMode,
   onMessagesChange,
   onInvitesChange,
@@ -39,7 +41,7 @@ export function AgentRoomView({
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const currentName = guestMode ? guestMode.name : isOwner ? 'Abdul Wasay' : 'Member';
+  const currentName = guestMode ? guestMode.name : currentUserName || (isOwner ? 'Abdul Wasay' : 'Member');
   const guestToken = guestMode?.token;
   const msgCountRef = useRef(messages.length);
   msgCountRef.current = messages.length;

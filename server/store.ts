@@ -194,35 +194,81 @@ function createInitialState(): AppState {
 }
 
 export class Store {
-  public state: AppState;
+  public state!: AppState;
   private filePath: string;
+  private kvUrl: string;
+  private kvToken: string;
+  private kvKey = 'aw_ai_state_v1';
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.filePath = path.join(dataDir, 'store.json');
+    this.kvUrl = (
+      process.env.KV_REST_API_URL ||
+      process.env.UPSTASH_REDIS_REST_URL ||
+      ''
+    )
+      .trim()
+      .replace(/\/$/, '');
+    this.kvToken = (
+      process.env.KV_REST_API_TOKEN ||
+      process.env.UPSTASH_REDIS_REST_TOKEN ||
+      ''
+    ).trim();
+
     if (fs.existsSync(this.filePath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<AppState>;
-        const defaults = createInitialState();
-        this.state = {
-          ...defaults,
-          ...parsed,
-          emailConfig: { ...defaults.emailConfig, ...(parsed.emailConfig ?? {}) },
-          emailLogs: Array.isArray(parsed.emailLogs) ? parsed.emailLogs : [],
-          agentRoom: Array.isArray(parsed.agentRoom) ? parsed.agentRoom : [],
-          invites: Array.isArray(parsed.invites) ? parsed.invites : [],
-        };
+        this.applyParsedState(parsed);
       } catch {
         this.state = createInitialState();
-        this.save();
+        this.saveLocal();
       }
     } else {
       this.state = createInitialState();
-      this.save();
+      this.saveLocal();
     }
 
     // Hydrate provider & email secrets from Vercel / process environment variables when present
     this.hydrateFromEnv();
+  }
+
+  private applyParsedState(parsed: Partial<AppState>): void {
+    const defaults = createInitialState();
+    this.state = {
+      ...defaults,
+      ...parsed,
+      emailConfig: { ...defaults.emailConfig, ...(parsed.emailConfig ?? {}) },
+      emailLogs: Array.isArray(parsed.emailLogs) ? parsed.emailLogs : [],
+      agentRoom: Array.isArray(parsed.agentRoom) ? parsed.agentRoom : [],
+      invites: Array.isArray(parsed.invites) ? parsed.invites : [],
+    };
+  }
+
+  public get hasCloudDb(): boolean {
+    return Boolean(this.kvUrl && this.kvToken);
+  }
+
+  // Pull latest shared state from Upstash Redis / Vercel KV so all serverless containers stay in sync
+  async syncFromCloud(): Promise<void> {
+    if (!this.hasCloudDb) return;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(`${this.kvUrl}/get/${this.kvKey}`, {
+        headers: { Authorization: `Bearer ${this.kvToken}` },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) return;
+      const data = (await res.json()) as { result?: string | null };
+      if (!data.result) return;
+      const parsed = JSON.parse(data.result) as Partial<AppState>;
+      this.applyParsedState(parsed);
+      this.hydrateFromEnv();
+    } catch {
+      // Keep current local state if Redis is momentarily unreachable
+    }
   }
 
   private hydrateFromEnv(): void {
@@ -259,9 +305,62 @@ export class Store {
     if (clean(process.env.OWNER_ALERT_EMAIL)) ec.ownerAlertEmail = clean(process.env.OWNER_ALERT_EMAIL);
   }
 
+  private saveLocal(): void {
+    try {
+      const tmp = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
+      fs.renameSync(tmp, this.filePath);
+    } catch {
+      // Ignore ephemeral disk write errors when cloud DB is primary
+    }
+  }
+
+  private serializeForCloud(): string {
+    let serialized = JSON.stringify(this.state);
+    // Stay safely under Upstash free-tier 1MB per-request limit by stripping base64 images if needed
+    if (serialized.length > 750_000) {
+      const compact: AppState = {
+        ...this.state,
+        sessions: this.state.sessions.slice(0, 60).map((s) => ({
+          ...s,
+          messages: s.messages.map((m) => (m.images ? { ...m, images: undefined } : m)),
+        })),
+      };
+      serialized = JSON.stringify(compact);
+    }
+    return serialized;
+  }
+
   save(): void {
-    const tmp = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, this.filePath);
+    this.saveLocal();
+    if (this.hasCloudDb) {
+      void this.saveCloud();
+    }
+  }
+
+  async saveAsync(): Promise<void> {
+    this.saveLocal();
+    if (this.hasCloudDb) {
+      await this.saveCloud();
+    }
+  }
+
+  private async saveCloud(): Promise<void> {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      await fetch(`${this.kvUrl}/set/${this.kvKey}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${this.kvToken}`,
+          'Content-Type': 'text/plain',
+        },
+        body: this.serializeForCloud(),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+    } catch {
+      // Non-fatal: local state still succeeded
+    }
   }
 }
