@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type ClipboardEvent,
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
@@ -23,6 +24,7 @@ import {
   Lock,
   LogOut,
   Mail,
+  Menu,
   MessageSquare,
   Mic,
   MicOff,
@@ -121,6 +123,7 @@ export function App() {
     return saved === 'light' ? 'light' : 'dark';
   });
   const [view, setView] = useState<ViewId>('chat');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [ownerAuthed, setOwnerAuthed] = useState(false);
   const [authRole, setAuthRole] = useState<'owner' | 'member'>('owner');
@@ -495,6 +498,24 @@ export function App() {
     void sendMessage(input);
   }
 
+  async function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imgFiles = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (imgFiles.length === 0) return;
+    e.preventDefault();
+    for (const file of imgFiles) {
+      try {
+        const dataUrl = await compressImageFile(file);
+        setAttachedImages((prev) => [...prev.slice(0, 3), { name: file.name || 'pasted-image.png', dataUrl }]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to paste image');
+      }
+    }
+  }
+
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -558,6 +579,7 @@ export function App() {
             adjustHeight();
           }}
           onKeyDown={handleKeyDown}
+          onPaste={(e) => void handlePaste(e)}
           placeholder={
             listening
               ? 'Listening... speak now'
@@ -796,8 +818,20 @@ export function App() {
         className="hidden"
       />
 
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen ? (
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          className="fixed inset-0 z-30 bg-black/50 md:hidden"
+        />
+      ) : null}
+
       {/* Sidebar */}
-      <aside className="w-[272px] shrink-0 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col">
+      <aside
+        className={`fixed md:static inset-y-0 left-0 z-40 w-[272px] shrink-0 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col transition-transform duration-200 md:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
         <div className="p-4 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
@@ -840,6 +874,7 @@ export function App() {
             onClick={() => {
               setActiveSessionId(null);
               setView('chat');
+              setMobileMenuOpen(false);
             }}
             className="w-full h-11 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[15px] font-semibold hover:opacity-90 flex items-center justify-center gap-2 transition-opacity cursor-pointer"
           >
@@ -864,6 +899,7 @@ export function App() {
                     setSelectedPersonaId(s.personaId);
                     setUseRag(s.useRag);
                     setView('chat');
+                    setMobileMenuOpen(false);
                   }}
                   className={`group flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[15px] transition-colors cursor-pointer ${
                     selected
@@ -893,7 +929,7 @@ export function App() {
         </div>
 
         {/* Workspace Navigation */}
-        <div className="p-3 border-t border-[var(--border)] space-y-1 shrink-0">
+        <div className="p-3 border-t border-[var(--border)] space-y-1 shrink-0" onClick={() => setMobileMenuOpen(false)}>
           <button
             type="button"
             onClick={() => setView('agents')}
@@ -990,6 +1026,29 @@ export function App() {
 
       {/* Main Stage */}
       <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {/* Mobile Top Bar */}
+        <div className="md:hidden h-14 px-4 border-b border-[var(--border)] bg-[var(--surface)] flex items-center justify-between shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open menu"
+            className="h-9 w-9 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center cursor-pointer"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <img src={logoSrc} alt="AW AI" className="h-8 w-auto rounded-lg" />
+          <button
+            type="button"
+            onClick={() => {
+              setActiveSessionId(null);
+              setView('chat');
+            }}
+            aria-label="New chat"
+            className="h-9 w-9 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
         {view === 'agents' ? (
           <AgentRoomView
             messages={agentRoom}
@@ -1014,13 +1073,13 @@ export function App() {
 
         {view === 'files' ? (
           <div className="flex-1 overflow-y-auto">
-            <FilesRagView documents={documents} onDocumentsChange={setDocuments} />
+            <FilesRagView documents={documents} isOwner={isOwner} onDocumentsChange={setDocuments} />
           </div>
         ) : null}
 
         {view === 'workflows' ? (
           <div className="flex-1 overflow-y-auto">
-            <WorkflowsView workflows={workflows} onWorkflowsChange={setWorkflows} />
+            <WorkflowsView workflows={workflows} isOwner={isOwner} onWorkflowsChange={setWorkflows} />
           </div>
         ) : null}
 

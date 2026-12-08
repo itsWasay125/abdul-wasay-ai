@@ -6,10 +6,11 @@ import type { PersonalWorkflow } from '../types';
 
 interface WorkflowsViewProps {
   workflows: PersonalWorkflow[];
+  isOwner?: boolean;
   onWorkflowsChange: (wfs: PersonalWorkflow[]) => void;
 }
 
-export function WorkflowsView({ workflows, onWorkflowsChange }: WorkflowsViewProps) {
+export function WorkflowsView({ workflows, isOwner = true, onWorkflowsChange }: WorkflowsViewProps) {
   const [selectedId, setSelectedId] = useState<string>(workflows[0]?.id ?? '');
   const [runInput, setRunInput] = useState('');
   const [running, setRunning] = useState(false);
@@ -141,17 +142,19 @@ export function WorkflowsView({ workflows, onWorkflowsChange }: WorkflowsViewPro
                       <span className="tabular-nums">{wf.runCount} runs</span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDelete(wf.id);
-                    }}
-                    className="p-1.5 text-[var(--muted)] hover:text-red-400 cursor-pointer"
-                    aria-label={`Delete ${wf.name}`}
-                  >
-                    <Trash2 className="w-4 h-4" strokeWidth={1.75} />
-                  </button>
+                  {isOwner ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDelete(wf.id);
+                      }}
+                      className="p-1.5 text-[var(--muted)] hover:text-red-400 cursor-pointer"
+                      aria-label={`Delete ${wf.name}`}
+                    >
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                    </button>
+                  ) : null}
                 </div>
               </div>
             );
@@ -203,58 +206,60 @@ export function WorkflowsView({ workflows, onWorkflowsChange }: WorkflowsViewPro
         </div>
       </div>
 
-      <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6">
-        <h2 className="text-[19px] font-semibold text-[var(--text)] mb-4">Create custom automation</h2>
-        <form onSubmit={handleCreate} className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <input
-            type="text"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Workflow name (e.g. Interview Prep Q&A)"
-            className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-          />
-          <input
-            type="text"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Short description"
-            className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-          />
-          <textarea
-            rows={3}
-            value={promptTemplate}
-            onChange={(e) => setPromptTemplate(e.target.value)}
-            placeholder="Prompt template (use {{input}} where your pasted text goes)"
-            className="md:col-span-2 p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-          />
-          <input
-            type="url"
-            value={webhookUrl}
-            onChange={(e) => setWebhookUrl(e.target.value)}
-            placeholder="Optional webhook URL (n8n, Make, Discord, Slack)"
-            className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-          />
-          <div className="flex items-center justify-between gap-4">
-            <label className="flex items-center gap-2 text-[15px] text-[var(--text)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useRag}
-                onChange={(e) => setUseRag(e.target.checked)}
-                className="w-4 h-4 accent-[#dde2d7]"
-              />
-              <span>Include My Files (RAG)</span>
-            </label>
-            <button
-              type="submit"
-              disabled={creating || !name.trim() || !promptTemplate.trim()}
-              className="h-11 px-5 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[15px] font-semibold hover:opacity-90 disabled:opacity-40 flex items-center gap-2 cursor-pointer"
-            >
-              <Plus className="w-[18px] h-[18px]" strokeWidth={1.75} />
-              <span>Save workflow</span>
-            </button>
-          </div>
-        </form>
-      </div>
+      {isOwner ? (
+        <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-6">
+          <h2 className="text-[19px] font-semibold text-[var(--text)] mb-4">Create custom automation</h2>
+          <form onSubmit={handleCreate} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Workflow name (e.g. Interview Prep Q&A)"
+              className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <input
+              type="text"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Short description"
+              className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <textarea
+              rows={3}
+              value={promptTemplate}
+              onChange={(e) => setPromptTemplate(e.target.value)}
+              placeholder="Prompt template (use {{input}} where your pasted text goes)"
+              className="md:col-span-2 p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <input
+              type="url"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="Optional webhook URL (n8n, Make, Discord, Slack)"
+              className="h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            <div className="flex items-center justify-between gap-4">
+              <label className="flex items-center gap-2 text-[15px] text-[var(--text)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={useRag}
+                  onChange={(e) => setUseRag(e.target.checked)}
+                  className="w-4 h-4 accent-[#dde2d7]"
+                />
+                <span>Include My Files (RAG)</span>
+              </label>
+              <button
+                type="submit"
+                disabled={creating || !name.trim() || !promptTemplate.trim()}
+                className="h-11 px-5 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[15px] font-semibold hover:opacity-90 disabled:opacity-40 flex items-center gap-2 cursor-pointer"
+              >
+                <Plus className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                <span>Save workflow</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </div>
   );
 }

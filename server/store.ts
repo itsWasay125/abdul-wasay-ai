@@ -14,8 +14,8 @@ function createInitialState(): AppState {
     'You own the backend, the RAG retrieval pipeline, the prompts, and the model routing with zero subscription fees.',
     '',
     '## Free LLM API Providers ($0 Permanent Free Tiers)',
-    '1. Groq Free Tier: Create a free API key at https://console.groq.com/keys — super fast Llama 3.3 70B responses.',
-    '2. Google Gemini Free: Create a free API key at https://aistudio.google.com/apikey — Gemini 2.0 Flash with generous free quota.',
+    '1. Groq Free Tier: Create a free API key at https://console.groq.com/keys — super fast openai/gpt-oss-20b responses.',
+    '2. Google Gemini Free: Create a free API key at https://aistudio.google.com/apikey — Gemini 3.8 Flash with generous free quota.',
     '3. OpenRouter Free: Create a free API key at https://openrouter.ai/keys — access free open-source models.',
     '4. Local Ollama: Install Ollama locally and run `ollama run llama3.2` for 100% offline private AI.',
     '',
@@ -226,6 +226,9 @@ export class Store {
   }
 
   private hydrateFromEnv(): void {
+    const clean = (v: string | undefined): string =>
+      (v ?? '').trim().replace(/^["'](.*)["']$/, '$1').trim();
+
     const envKeys: Record<string, string | undefined> = {
       'prov-groq': process.env.GROQ_API_KEY,
       'prov-gemini': process.env.GEMINI_API_KEY,
@@ -233,24 +236,27 @@ export class Store {
       'prov-nvidia-glm': process.env.NVIDIA_API_KEY,
     };
     for (const p of this.state.providers) {
-      const k = envKeys[p.id];
-      if (k && !p.apiKey) p.apiKey = k.trim();
-      if (p.baseUrl.includes('api.openai.com') && process.env.OPENAI_API_KEY && !p.apiKey) {
-        p.apiKey = process.env.OPENAI_API_KEY.trim();
+      const k = clean(envKeys[p.id]);
+      if (k && !p.apiKey) p.apiKey = k;
+      if (p.baseUrl.includes('api.openai.com') && clean(process.env.OPENAI_API_KEY) && !p.apiKey) {
+        p.apiKey = clean(process.env.OPENAI_API_KEY);
       }
     }
 
     const ec = this.state.emailConfig;
-    if (process.env.EMAIL_PROVIDER === 'smtp' || process.env.EMAIL_PROVIDER === 'resend') {
-      ec.provider = process.env.EMAIL_PROVIDER;
+    const envProvider = clean(process.env.EMAIL_PROVIDER).toLowerCase();
+    if (envProvider === 'smtp' || envProvider === 'resend') {
+      ec.provider = envProvider;
+    } else if (clean(process.env.SMTP_USER) && clean(process.env.SMTP_PASS) && !clean(process.env.RESEND_API_KEY)) {
+      ec.provider = 'smtp';
     }
-    if (process.env.EMAIL_FROM) ec.fromEmail = process.env.EMAIL_FROM.trim();
-    if (process.env.RESEND_API_KEY && !ec.resendApiKey) ec.resendApiKey = process.env.RESEND_API_KEY.trim();
-    if (process.env.SMTP_HOST) ec.smtpHost = process.env.SMTP_HOST.trim();
-    if (process.env.SMTP_PORT) ec.smtpPort = Number(process.env.SMTP_PORT) || ec.smtpPort;
-    if (process.env.SMTP_USER && !ec.smtpUser) ec.smtpUser = process.env.SMTP_USER.trim();
-    if (process.env.SMTP_PASS && !ec.smtpPass) ec.smtpPass = process.env.SMTP_PASS.trim();
-    if (process.env.OWNER_ALERT_EMAIL) ec.ownerAlertEmail = process.env.OWNER_ALERT_EMAIL.trim();
+    if (clean(process.env.EMAIL_FROM)) ec.fromEmail = clean(process.env.EMAIL_FROM);
+    if (clean(process.env.RESEND_API_KEY) && !ec.resendApiKey) ec.resendApiKey = clean(process.env.RESEND_API_KEY);
+    if (clean(process.env.SMTP_HOST)) ec.smtpHost = clean(process.env.SMTP_HOST);
+    if (clean(process.env.SMTP_PORT)) ec.smtpPort = Number(clean(process.env.SMTP_PORT)) || ec.smtpPort;
+    if (clean(process.env.SMTP_USER) && !ec.smtpUser) ec.smtpUser = clean(process.env.SMTP_USER);
+    if (clean(process.env.SMTP_PASS) && !ec.smtpPass) ec.smtpPass = clean(process.env.SMTP_PASS);
+    if (clean(process.env.OWNER_ALERT_EMAIL)) ec.ownerAlertEmail = clean(process.env.OWNER_ALERT_EMAIL);
   }
 
   save(): void {

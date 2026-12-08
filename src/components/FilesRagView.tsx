@@ -5,10 +5,11 @@ import type { KnowledgeDocument, RetrievalHit } from '../types';
 
 interface FilesRagViewProps {
   documents: KnowledgeDocument[];
+  isOwner?: boolean;
   onDocumentsChange: (docs: KnowledgeDocument[]) => void;
 }
 
-export function FilesRagView({ documents, onDocumentsChange }: FilesRagViewProps) {
+export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: FilesRagViewProps) {
   const [title, setTitle] = useState('');
   const [tag, setTag] = useState('Notes');
   const [filename, setFilename] = useState('');
@@ -290,14 +291,16 @@ export function FilesRagView({ documents, onDocumentsChange }: FilesRagViewProps
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleDelete(doc.id)}
-                className="p-2 rounded-lg text-[var(--muted)] hover:text-red-400 cursor-pointer"
-                aria-label={`Delete ${doc.title}`}
-              >
-                <Trash2 className="w-[18px] h-[18px]" strokeWidth={1.75} />
-              </button>
+              {isOwner ? (
+                <button
+                  type="button"
+                  onClick={() => void handleDelete(doc.id)}
+                  className="p-2 rounded-lg text-[var(--muted)] hover:text-red-400 cursor-pointer"
+                  aria-label={`Delete ${doc.title}`}
+                >
+                  <Trash2 className="w-[18px] h-[18px]" strokeWidth={1.75} />
+                </button>
+              ) : null}
             </div>
           ))}
         </div>
