@@ -21,6 +21,7 @@ import {
   Cpu,
   FileText,
   FileUp,
+  GitBranch,
   Image as ImageIcon,
   Layers,
   Lock,
@@ -57,6 +58,9 @@ const EmailView = lazy(() =>
 const FilesRagView = lazy(() =>
   import('./components/FilesRagView').then((m) => ({ default: m.FilesRagView })),
 );
+const GitHubView = lazy(() =>
+  import('./components/GitHubView').then((m) => ({ default: m.GitHubView })),
+);
 const ModelsView = lazy(() =>
   import('./components/ModelsView').then((m) => ({ default: m.ModelsView })),
 );
@@ -75,12 +79,13 @@ import type {
   Persona,
   PersonalWorkflow,
   PublicEmailConfig,
+  PublicGithubAccount,
   PublicLlmProvider,
   RoomInvite,
   RoomParticipant,
 } from './types';
 
-type ViewId = 'chat' | 'agents' | 'email' | 'files' | 'workflows' | 'models';
+type ViewId = 'chat' | 'agents' | 'github' | 'email' | 'files' | 'workflows' | 'models';
 type ThemeMode = 'dark' | 'light';
 
 // Minimal Web SpeechRecognition type for voice input without extra dependencies
@@ -245,6 +250,12 @@ export function App() {
   const [agentRooms, setAgentRooms] = useState<AgentRoomSummary[]>([]);
   const [roomMembers, setRoomMembers] = useState<RoomParticipant[]>([]);
   const [invites, setInvites] = useState<RoomInvite[]>([]);
+  const [githubAccount, setGithubAccount] = useState<PublicGithubAccount>({
+    connected: false,
+    login: '',
+    name: '',
+    avatarUrl: '',
+  });
 
   // Guest invite mode (?invite=<token>) — isolates guests strictly to the shared Agent Room
   const [inviteTokenFromUrl, setInviteTokenFromUrl] = useState<string | null>(() =>
@@ -340,6 +351,7 @@ export function App() {
     if (res.agentRooms) setAgentRooms(res.agentRooms);
     if (res.roomMembers) setRoomMembers(res.roomMembers);
     if (res.invites) setInvites(res.invites);
+    if (res.githubAccount) setGithubAccount(res.githubAccount);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -430,6 +442,7 @@ export function App() {
     setProviders([]);
     setEmailLogs([]);
     setInvites([]);
+    setGithubAccount({ connected: false, login: '', name: '', avatarUrl: '' });
     setActiveSessionId(null);
     setView('chat');
   }
@@ -1220,6 +1233,26 @@ export function App() {
             <span className="text-[13px] font-mono tabular-nums">3</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setView('github')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'github'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <GitBranch className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>GitHub & Repos</span>
+            </span>
+            <span
+              className={`w-2.5 h-2.5 rounded-full ${
+                githubAccount.connected ? 'bg-emerald-500' : 'bg-[var(--border-strong)]'
+              }`}
+            />
+          </button>
+
           {isOwner ? (
             <button
               type="button"
@@ -1349,6 +1382,16 @@ export function App() {
               onInvitesChange={setInvites}
               onDirectLoginSuccess={handleDirectLoginSuccess}
             />
+          ) : null}
+
+          {view === 'github' ? (
+            <div className="flex-1 overflow-y-auto">
+              <GitHubView
+                account={githubAccount}
+                onAccountChange={setGithubAccount}
+                onDocumentAdded={(doc) => setDocuments((prev) => [doc, ...prev])}
+              />
+            </div>
           ) : null}
 
           {isOwner && view === 'email' ? (

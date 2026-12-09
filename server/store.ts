@@ -207,6 +207,7 @@ function createInitialState(): AppState {
     agentRooms: [createDefaultGeneralRoom(now)],
     roomMembers: [{ name: 'Abdul Wasay', role: 'owner', lastSeenAt: now }],
     invites: [],
+    githubAccounts: {},
   };
 }
 
@@ -282,6 +283,10 @@ export class Store {
       agentRooms: rooms,
       roomMembers: members,
       invites: Array.isArray(parsed.invites) ? parsed.invites : [],
+      githubAccounts:
+        parsed.githubAccounts && typeof parsed.githubAccounts === 'object'
+          ? parsed.githubAccounts
+          : {},
     };
   }
 

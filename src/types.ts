@@ -150,6 +150,13 @@ export interface RoomInvite {
   acceptedAt?: string;
 }
 
+export interface PublicGithubAccount {
+  connected: boolean;
+  login: string;
+  name: string;
+  avatarUrl: string;
+}
+
 export interface BootstrapResponse {
   role?: 'owner' | 'member';
   userName?: string;
@@ -166,4 +173,5 @@ export interface BootstrapResponse {
   agentRooms?: AgentRoomSummary[];
   roomMembers?: RoomParticipant[];
   invites: RoomInvite[];
+  githubAccount?: PublicGithubAccount;
 }

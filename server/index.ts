@@ -16,6 +16,20 @@ import {
   type AuthRole,
 } from './auth.js';
 import { isValidEmail, sendEmailMessage, toPublicEmailConfig } from './email.js';
+import {
+  commitRepoFile,
+  createGithubRepo,
+  createRepoBranch,
+  createRepoIssue,
+  createRepoPullRequest,
+  getRepoBranches,
+  getRepoCommits,
+  getRepoContents,
+  getRepoIssuesAndPrs,
+  listGithubRepos,
+  toPublicGithubAccount,
+  verifyGithubToken,
+} from './github.js';
 import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
 import { buildDocumentChunks, retrieveChunks } from './rag.js';
 import { DEFAULT_ROOM_ID, Store } from './store.js';
@@ -196,6 +210,9 @@ app.get('/api/bootstrap', (_req, res) => {
     agentRooms: summarizeRoomsForActor(store.state.agentRooms, actor),
     roomMembers: store.state.roomMembers,
     invites: isOwner ? store.state.invites.filter((i) => !i.revoked) : [],
+    githubAccount: toPublicGithubAccount(
+      store.state.githubAccounts?.[`${role}:${normName(userName)}`],
+    ),
   });
 });
 
@@ -1515,6 +1532,292 @@ app.delete('/api/agent-room', async (req, res) => {
     return room.id;
   });
   res.json({ ok: true, roomId: clearedId });
+});
+
+// --- Per-User GitHub & Git Repository Integration ---
+function getGithubUserKey(res: Response): string {
+  const role = (res.locals.role as AuthRole) || 'member';
+  const name = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
+  return `${role}:${normName(name)}`;
+}
+
+function getUserGithubToken(res: Response): string | null {
+  const acc = store.state.githubAccounts?.[getGithubUserKey(res)];
+  return acc?.token?.trim() || null;
+}
+
+app.get('/api/github/status', (_req, res) => {
+  const acc = store.state.githubAccounts?.[getGithubUserKey(res)];
+  res.json({ account: toPublicGithubAccount(acc) });
+});
+
+app.post('/api/github/connect', async (req, res) => {
+  const token = String(req.body?.token ?? '').trim();
+  if (!token) {
+    res.status(400).json({ error: 'Paste a GitHub Personal Access Token first' });
+    return;
+  }
+  try {
+    const account = await verifyGithubToken(token);
+    const key = getGithubUserKey(res);
+    await store.mutateAndSave(() => {
+      if (!store.state.githubAccounts) store.state.githubAccounts = {};
+      store.state.githubAccounts[key] = account;
+    });
+    res.json({ account: toPublicGithubAccount(account) });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? `GitHub auth failed: ${err.message}` : 'Invalid GitHub token',
+    });
+  }
+});
+
+app.delete('/api/github/disconnect', async (_req, res) => {
+  const key = getGithubUserKey(res);
+  await store.mutateAndSave(() => {
+    if (store.state.githubAccounts) delete store.state.githubAccounts[key];
+  });
+  res.json({ account: toPublicGithubAccount(null) });
+});
+
+app.get('/api/github/repos', async (_req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  try {
+    const repos = await listGithubRepos(token);
+    res.json({ repos });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load repos' });
+  }
+});
+
+app.post('/api/github/repos', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const name = String(req.body?.name ?? '').trim();
+  const description = String(req.body?.description ?? '').trim();
+  const isPrivate = Boolean(req.body?.isPrivate);
+  if (!name) {
+    res.status(400).json({ error: 'Repository name is required' });
+    return;
+  }
+  try {
+    const repo = await createGithubRepo(token, { name, description, isPrivate });
+    res.status(201).json({ repo });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create repo' });
+  }
+});
+
+app.get('/api/github/repo/:owner/:repo/overview', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const branch = typeof req.query.branch === 'string' && req.query.branch ? req.query.branch : 'main';
+  try {
+    const [branches, commits, contents, issues] = await Promise.all([
+      getRepoBranches(token, owner, repo),
+      getRepoCommits(token, owner, repo, branch).catch(() => []),
+      getRepoContents(token, owner, repo, '', branch).catch(() => ({ kind: 'dir' as const, entries: [] })),
+      getRepoIssuesAndPrs(token, owner, repo).catch(() => []),
+    ]);
+    res.json({
+      branches,
+      commits,
+      entries: contents.kind === 'dir' ? contents.entries : [],
+      issues,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load repo overview' });
+  }
+});
+
+app.get('/api/github/repo/:owner/:repo/contents', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+  const branch = typeof req.query.branch === 'string' && req.query.branch ? req.query.branch : 'main';
+  try {
+    const result = await getRepoContents(token, owner, repo, filePath, branch);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to read path' });
+  }
+});
+
+app.put('/api/github/repo/:owner/:repo/file', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const filePath = String(req.body?.path ?? '').trim();
+  const branch = String(req.body?.branch ?? 'main').trim() || 'main';
+  const message = String(req.body?.message ?? '').trim();
+  const content = String(req.body?.content ?? '');
+  const sha = typeof req.body?.sha === 'string' && req.body.sha ? req.body.sha : undefined;
+  if (!filePath || !message) {
+    res.status(400).json({ error: 'File path and commit message are required' });
+    return;
+  }
+  try {
+    const commit = await commitRepoFile(token, {
+      owner,
+      repo,
+      path: filePath,
+      branch,
+      message,
+      content,
+      sha,
+    });
+    res.json({ commit });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Commit failed' });
+  }
+});
+
+app.post('/api/github/repo/:owner/:repo/branches', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const name = String(req.body?.name ?? '').trim();
+  const fromSha = String(req.body?.fromSha ?? '').trim();
+  if (!name || !fromSha) {
+    res.status(400).json({ error: 'Branch name and base commit SHA are required' });
+    return;
+  }
+  try {
+    const branch = await createRepoBranch(token, owner, repo, name, fromSha);
+    res.status(201).json({ branch });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Branch creation failed' });
+  }
+});
+
+app.post('/api/github/repo/:owner/:repo/issues', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const title = String(req.body?.title ?? '').trim();
+  const body = String(req.body?.body ?? '').trim();
+  if (!title) {
+    res.status(400).json({ error: 'Issue title is required' });
+    return;
+  }
+  try {
+    const issue = await createRepoIssue(token, owner, repo, title, body);
+    res.status(201).json({ issue });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Issue creation failed' });
+  }
+});
+
+app.post('/api/github/repo/:owner/:repo/pulls', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const title = String(req.body?.title ?? '').trim();
+  const body = String(req.body?.body ?? '').trim();
+  const head = String(req.body?.head ?? '').trim();
+  const base = String(req.body?.base ?? '').trim();
+  if (!title || !head || !base) {
+    res.status(400).json({ error: 'Title, head branch, and base branch are required' });
+    return;
+  }
+  try {
+    const pr = await createRepoPullRequest(token, { owner, repo, title, body, head, base });
+    res.status(201).json({ pr });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Pull request failed' });
+  }
+});
+
+app.post('/api/github/repo/:owner/:repo/ai-review', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const filePath = String(req.body?.path ?? '').trim();
+  const code = String(req.body?.content ?? '').slice(0, 18000);
+  const mode = String(req.body?.mode ?? 'review').trim();
+  if (!code.trim()) {
+    res.status(400).json({ error: 'File content is required for AI analysis' });
+    return;
+  }
+  const instruction =
+    mode === 'explain'
+      ? `Explain what this file (${owner}/${repo}/${filePath}) does in clear, practical steps:`
+      : `Review this file (${owner}/${repo}/${filePath}) for bugs, security issues, and improvements with concise fixes:`;
+
+  const result = await generateWithFailover(
+    store.state.providers,
+    null,
+    'You are a senior software engineer reviewing GitHub repository code inside Abdul Wasay AI. Give crisp, actionable, Markdown-formatted feedback.',
+    `${instruction}\n\n\`\`\`\n${code}\n\`\`\``,
+    [],
+    [],
+    [],
+    (ev) => notifyOwnerOnKeyError('GitHub AI Review', ev),
+  );
+  res.json({ output: result.answer, latencyMs: result.latencyMs });
+});
+
+app.post('/api/github/repo/:owner/:repo/index-rag', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const filePath = String(req.body?.path ?? '').trim();
+  const content = String(req.body?.content ?? '').trim();
+  if (!filePath || !content) {
+    res.status(400).json({ error: 'File path and content are required' });
+    return;
+  }
+  const docId = `doc_${crypto.randomBytes(6).toString('hex')}`;
+  const title = `${repo}/${filePath}`;
+  const chunks = buildDocumentChunks(docId, title, content);
+  const doc: KnowledgeDocument = {
+    id: docId,
+    title,
+    filename: `${owner}-${repo}-${filePath.replace(/\//g, '-')}`,
+    tag: `GitHub:${repo}`,
+    content,
+    chunkCount: chunks.length,
+    sizeBytes: Buffer.byteLength(content, 'utf8'),
+    createdAt: new Date().toISOString(),
+  };
+  await store.mutateAndSave(() => {
+    store.state.documents.unshift(doc);
+    store.state.chunks.push(...chunks);
+  });
+  res.status(201).json({ document: doc });
 });
 
 // JSON error middleware

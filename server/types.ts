@@ -176,6 +176,14 @@ export interface RoomInvite {
   revoked?: boolean;
 }
 
+export interface GithubAccount {
+  token: string;
+  login: string;
+  name: string;
+  avatarUrl: string;
+  connectedAt: string;
+}
+
 export interface AppState {
   documents: KnowledgeDocument[];
   chunks: DocumentChunk[];
@@ -189,4 +197,5 @@ export interface AppState {
   agentRooms: AgentRoom[];
   roomMembers: RoomParticipant[];
   invites: RoomInvite[];
+  githubAccounts?: Record<string, GithubAccount>;
 }
