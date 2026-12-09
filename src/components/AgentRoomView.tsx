@@ -69,7 +69,7 @@ function formatTime(iso: string): string {
 function isRecentlyActive(lastSeenAt: string): boolean {
   const ts = Date.parse(lastSeenAt);
   if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < 2 * 60 * 1000;
+  return Date.now() - ts < 45 * 1000;
 }
 
 function messageSignature(list: AgentRoomMessage[]): string {
@@ -1012,9 +1012,7 @@ export function AgentRoomView({
                 <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                 <span className="truncate font-medium">{currentName} (You)</span>
               </span>
-              <span className="text-[11px] font-mono text-[var(--muted)]">
-                {guestMode ? 'guest' : isOwner ? 'owner' : 'member'}
-              </span>
+              <span className="text-[11.5px] font-medium text-emerald-500 shrink-0">Online</span>
             </div>
             {otherParticipants.length === 0 ? (
               <div className="px-2.5 py-2 text-[12.5px] text-[var(--muted)]">
@@ -1039,7 +1037,13 @@ export function AgentRoomView({
                       />
                       <span className="truncate">{p.name}</span>
                     </span>
-                    <span className="text-[11.5px] text-[var(--muted)] shrink-0">Message</span>
+                    <span
+                      className={`text-[11.5px] shrink-0 ${
+                        online ? 'text-emerald-500 font-medium' : 'text-[var(--muted)]'
+                      }`}
+                    >
+                      {online ? 'Online' : 'Offline'}
+                    </span>
                   </button>
                 );
               })
@@ -1078,7 +1082,7 @@ export function AgentRoomView({
                 ) : null}
                 <span className="inline-flex items-center gap-1.5 text-[12px] font-mono text-[var(--muted)] tabular-nums">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {Math.max(1, activeCount)} active
+                  {Math.max(1, activeCount)} online
                 </span>
               </div>
               <p className="text-[13px] text-[var(--muted)] truncate">

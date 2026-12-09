@@ -983,20 +983,17 @@ function upsertParticipant(
   list: RoomParticipant[],
   name: string,
   role: 'owner' | 'member' | 'guest',
-): { existedRecently: boolean } {
+): { isFirstTime: boolean } {
   const clean = name.trim().slice(0, 40);
-  if (!clean || normName(clean) === 'guest') return { existedRecently: true };
+  if (!clean || normName(clean) === 'guest') return { isFirstTime: false };
   const now = new Date().toISOString();
-  const nowMs = Date.now();
   const idx = list.findIndex((p) => normName(p.name) === normName(clean));
   if (idx >= 0) {
-    const prevMs = Date.parse(list[idx].lastSeenAt || '') || 0;
-    const existedRecently = nowMs - prevMs < JOIN_COOLDOWN_MS;
     list[idx] = { name: clean, role, lastSeenAt: now, joinedAt: list[idx].joinedAt || now };
-    return { existedRecently };
+    return { isFirstTime: false };
   }
   list.push({ name: clean, role, lastSeenAt: now, joinedAt: now });
-  return { existedRecently: false };
+  return { isFirstTime: true };
 }
 
 function mergeMessagesById(base: AgentRoomMessage[], incoming: AgentRoomMessage[]): AgentRoomMessage[] {
@@ -1094,7 +1091,7 @@ app.get('/api/invites/verify/:token', (req, res) => {
   });
 });
 
-app.get('/api/agent-room', (req, res) => {
+app.get('/api/agent-room', async (req, res) => {
   const actor = resolveRoomActor(req);
   if (!actor) {
     res.status(401).json({ error: 'Sign-in or valid invite required' });
@@ -1104,13 +1101,25 @@ app.get('/api/agent-room', (req, res) => {
   const target = store.state.agentRooms.find((r) => r.id === requestedRoomId);
   const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
 
-  // Refresh presence timestamp only for already-joined participants so polling never suppresses join announcements
+  // Refresh presence timestamp for already-joined participants; persist every ~20s so Online status works across Vercel containers
   const meNorm = normName(actor.name);
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const memberEntry = store.state.roomMembers.find((p) => normName(p.name) === meNorm);
+  const prevSeenMs = memberEntry ? Date.parse(memberEntry.lastSeenAt || '') || 0 : nowMs;
   if (memberEntry) memberEntry.lastSeenAt = nowIso;
   const roomPart = room.participants.find((p) => normName(p.name) === meNorm);
   if (roomPart) roomPart.lastSeenAt = nowIso;
+
+  if (memberEntry && nowMs - prevSeenMs > 20_000) {
+    await store.mutateAndSave(() => {
+      const m = store.state.roomMembers.find((p) => normName(p.name) === meNorm);
+      if (m) m.lastSeenAt = nowIso;
+      const r = store.state.agentRooms.find((rm) => rm.id === room.id);
+      const rp = r?.participants.find((p) => normName(p.name) === meNorm);
+      if (rp) rp.lastSeenAt = nowIso;
+    });
+  }
 
   const visibleMessages = sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner, room);
   res.json({
@@ -1135,10 +1144,10 @@ app.post('/api/agent-room/join', async (req, res) => {
     const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
 
     upsertParticipant(store.state.roomMembers, actor.name, actor.role);
-    const { existedRecently } = upsertParticipant(room.participants, actor.name, actor.role);
+    const { isFirstTime } = upsertParticipant(room.participants, actor.name, actor.role);
 
     let joinEntry: AgentRoomMessage | null = null;
-    if (!existedRecently && normName(actor.name) !== 'guest') {
+    if (isFirstTime && normName(actor.name) !== 'guest') {
       const now = new Date().toISOString();
       joinEntry = {
         id: `sys_${crypto.randomBytes(5).toString('hex')}`,
