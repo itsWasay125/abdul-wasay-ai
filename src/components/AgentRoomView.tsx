@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../api';
+import { EmojiPicker } from './EmojiPicker';
 import { MarkdownText } from './MarkdownText';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import type { AgentRoomMessage, AgentRoomSummary, RoomInvite, RoomParticipant } from '../types';
@@ -258,6 +259,7 @@ export function AgentRoomView({
   const [loggingIn, setLoggingIn] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const audienceRef = useRef<HTMLDivElement | null>(null);
   const roomCacheRef = useRef<Map<string, AgentRoomMessage[]>>(
     new Map([
@@ -1633,9 +1635,16 @@ export function AgentRoomView({
               ) : null}
             </div>
 
-            {/* Row 2: Input + Send */}
+            {/* Row 2: Emoji + Input + Send */}
             <div className="flex items-center gap-2">
+              <EmojiPicker
+                onSelect={(emoji) => {
+                  setInput((prev) => `${prev}${emoji}`);
+                  inputRef.current?.focus();
+                }}
+              />
               <input
+                ref={inputRef}
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
