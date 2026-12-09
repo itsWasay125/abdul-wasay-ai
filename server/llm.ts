@@ -83,7 +83,7 @@ async function callOpenAiCompatible(
 
     const messages = [
       { role: 'system', content: systemPrompt },
-      ...history.slice(-16).map((m) => ({ role: m.role, content: m.content })),
+      ...history.slice(-24).map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: userContent },
     ];
 

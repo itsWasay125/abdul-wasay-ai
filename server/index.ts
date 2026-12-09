@@ -844,7 +844,7 @@ const ROOM_AGENTS = [
 
 type RoomActor = { name: string; role: 'owner' | 'member' | 'guest'; isOwner: boolean };
 
-const AGENT_PREFIX_RE = /^\[(?:Planner|Coder|Reviewer)\]:\s*/i;
+const AGENT_PREFIX_RE = /^(?:\[(?:Planner|Coder|Reviewer)\]|\(@?(?:Planner|Coder|Reviewer)\)):\s*/i;
 const JOIN_COOLDOWN_MS = 60 * 1000;
 const MAX_ROOM_MESSAGES = 300;
 const MAX_ROOMS = 60;
@@ -1433,11 +1433,14 @@ app.post('/api/agent-room/message', async (req, res) => {
         }
         return true;
       })
-      .slice(-10)
+      .slice(-24)
       .map((m) => ({
         id: m.id,
         role: m.senderType === 'user' ? 'user' : 'assistant',
-        content: m.senderType === 'user' ? `${m.senderName}: ${m.content}` : m.content,
+        content:
+          m.senderType === 'user'
+            ? `${m.senderName}: ${m.content}`
+            : `(@${m.senderName}): ${m.content}`,
         createdAt: m.createdAt,
       }));
 
@@ -1450,12 +1453,17 @@ app.post('/api/agent-room/message', async (req, res) => {
 
   if (selectedAgent) {
     const hits = useRag ? retrieveChunks(message, store.state.chunks, 3) : [];
+    const sharedMemoryPrompt =
+      `${selectedAgent.prompt}\n\n` +
+      `Shared room awareness: You are in a multi-person group chat alongside human teammates and fellow AI agents (@Planner, @Coder, @Reviewer). ` +
+      `You can see the full recent room conversation above — human messages are prefixed with "Name:" and fellow AI agent replies with "(@Agent):". ` +
+      `Always keep track of who said what (never confuse two teammates), build directly on what @Planner, @Coder, @Reviewer, and teammates already discussed, and reply naturally without putting your own name/prefix at the start.`;
 
     const result = await generateWithFailover(
       store.state.providers,
       null,
-      selectedAgent.prompt,
-      message,
+      sharedMemoryPrompt,
+      `${actor.name}: ${message}`,
       hits,
       contextHistory,
       [],
