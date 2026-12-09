@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Hash,
+  History,
   Link2,
   Lock,
   LogIn,
@@ -657,6 +658,24 @@ export function AgentRoomView({
     onInvitesChange?.(invites.filter((i) => i.id !== id));
   }
 
+  async function handleToggleShareHistory() {
+    if (!activeRoom || !isOwner || isDmRoom) return;
+    const nextValue = activeRoom.shareHistory === false;
+    try {
+      const res = await apiRequest<{
+        roomId: string;
+        shareHistory: boolean;
+        rooms: AgentRoomSummary[];
+      }>(`/api/agent-room/rooms/${encodeURIComponent(activeRoom.id)}/history`, {
+        method: 'PATCH',
+        body: JSON.stringify({ shareHistory: nextValue }),
+      });
+      setRooms(res.rooms);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update history visibility');
+    }
+  }
+
   async function handleClear() {
     await apiRequest(`/api/agent-room?roomId=${encodeURIComponent(activeRoomId)}`, {
       method: 'DELETE',
@@ -1057,6 +1076,28 @@ export function AgentRoomView({
               >
                 <LogIn className="w-3.5 h-3.5" />
                 <span>Member Login</span>
+              </button>
+            ) : null}
+
+            {!guestMode && isOwner && !isDmRoom ? (
+              <button
+                type="button"
+                onClick={() => void handleToggleShareHistory()}
+                title={
+                  activeRoom?.shareHistory !== false
+                    ? 'New users see previous messages — click to hide old history from new joiners'
+                    : 'New users only see messages after joining — click to share previous messages'
+                }
+                className={`h-9 px-3 rounded-lg border text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  activeRoom?.shareHistory !== false
+                    ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)]'
+                    : 'bg-transparent border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {activeRoom?.shareHistory !== false ? 'History: On' : 'History: New only'}
+                </span>
               </button>
             ) : null}
 

@@ -134,6 +134,7 @@ export interface AgentRoomSummary {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+  shareHistory?: boolean;
   allowedUsers?: string[];
   dmParticipants?: [string, string];
   participantCount: number;

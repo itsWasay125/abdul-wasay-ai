@@ -149,6 +149,7 @@ export interface RoomParticipant {
   name: string;
   role: 'owner' | 'member' | 'guest';
   lastSeenAt: string;
+  joinedAt?: string;
 }
 
 export interface AgentRoom {
@@ -158,6 +159,7 @@ export interface AgentRoom {
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+  shareHistory?: boolean;
   allowedUsers?: string[];
   dmParticipants?: [string, string];
   participants: RoomParticipant[];

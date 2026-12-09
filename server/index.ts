@@ -192,7 +192,7 @@ app.get('/api/bootstrap', (_req, res) => {
     providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
     emailConfig: isOwner ? toPublicEmailConfig(store.state.emailConfig) : null,
     emailLogs: isOwner ? store.state.emailLogs : [],
-    agentRoom: sanitizeMessagesForActor(generalRoom.messages, userName, isOwner),
+    agentRoom: sanitizeMessagesForActor(generalRoom.messages, userName, isOwner, generalRoom),
     agentRooms: summarizeRoomsForActor(store.state.agentRooms, actor),
     roomMembers: store.state.roomMembers,
     invites: isOwner ? store.state.invites.filter((i) => !i.revoked) : [],
@@ -940,9 +940,19 @@ function sanitizeMessagesForActor(
   messages: AgentRoomMessage[],
   actorName: string,
   isOwner: boolean,
+  room?: AgentRoom,
 ): AgentRoomMessage[] {
+  let minCreatedAt: string | null = null;
+  if (room && room.shareHistory === false && !isOwner) {
+    const part = room.participants.find((p) => normName(p.name) === normName(actorName));
+    minCreatedAt = part?.joinedAt || new Date().toISOString();
+  }
   return messages
-    .filter((m) => canSeeMessage(m, actorName))
+    .filter((m) => {
+      if (!canSeeMessage(m, actorName)) return false;
+      if (minCreatedAt && m.createdAt < minCreatedAt) return false;
+      return true;
+    })
     .map((m) => (isOwner ? m : { ...m, providerUsed: undefined }));
 }
 
@@ -961,10 +971,11 @@ function summarizeRoomsForActor(rooms: AgentRoom[], actor: RoomActor) {
       createdBy: r.createdBy,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
+      shareHistory: r.shareHistory !== false,
       allowedUsers: r.allowedUsers,
       dmParticipants: r.dmParticipants,
       participantCount: r.participants.length,
-      messageCount: r.messages.filter((m) => canSeeMessage(m, actor.name)).length,
+      messageCount: sanitizeMessagesForActor(r.messages, actor.name, actor.isOwner, r).length,
     }));
 }
 
@@ -981,10 +992,10 @@ function upsertParticipant(
   if (idx >= 0) {
     const prevMs = Date.parse(list[idx].lastSeenAt || '') || 0;
     const existedRecently = nowMs - prevMs < JOIN_COOLDOWN_MS;
-    list[idx] = { name: clean, role, lastSeenAt: now };
+    list[idx] = { name: clean, role, lastSeenAt: now, joinedAt: list[idx].joinedAt || now };
     return { existedRecently };
   }
-  list.push({ name: clean, role, lastSeenAt: now });
+  list.push({ name: clean, role, lastSeenAt: now, joinedAt: now });
   return { existedRecently: false };
 }
 
@@ -1077,7 +1088,7 @@ app.get('/api/invites/verify/:token', (req, res) => {
   res.json({
     ok: true,
     invite: { id: invite?.id ?? token.split('.')[0], email: invite?.email ?? '' },
-    agentRoom: sanitizeMessagesForActor(general.messages, guestActor.name, false),
+    agentRoom: sanitizeMessagesForActor(general.messages, guestActor.name, false, general),
     agentRooms: summarizeRoomsForActor(store.state.agentRooms, guestActor),
     roomMembers: store.state.roomMembers,
   });
@@ -1101,7 +1112,7 @@ app.get('/api/agent-room', (req, res) => {
   const roomPart = room.participants.find((p) => normName(p.name) === meNorm);
   if (roomPart) roomPart.lastSeenAt = nowIso;
 
-  const visibleMessages = sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner);
+  const visibleMessages = sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner, room);
   res.json({
     roomId: room.id,
     messages: visibleMessages,
@@ -1144,7 +1155,7 @@ app.post('/api/agent-room/join', async (req, res) => {
     return {
       roomId: room.id,
       announced: Boolean(joinEntry),
-      visibleMessages: sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner),
+      visibleMessages: sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner, room),
       rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
       participants: [...store.state.roomMembers],
     };
@@ -1159,6 +1170,29 @@ app.post('/api/agent-room/join', async (req, res) => {
     rooms,
     participants,
   });
+});
+
+app.patch('/api/agent-room/rooms/:id/history', requireOwner, async (req, res) => {
+  const shareHistory = Boolean(req.body?.shareHistory);
+  const ownerName = (res.locals.userName as string) || 'Abdul Wasay';
+  const ownerActor: RoomActor = { name: ownerName, role: 'owner', isOwner: true };
+
+  const outcome = await store.mutateAndSave(() => {
+    const room = store.state.agentRooms.find((r) => r.id === req.params.id);
+    if (!room) return null;
+    room.shareHistory = shareHistory;
+    return {
+      roomId: room.id,
+      shareHistory: room.shareHistory,
+      rooms: summarizeRoomsForActor(store.state.agentRooms, ownerActor),
+    };
+  });
+
+  if (!outcome) {
+    res.status(404).json({ error: 'Room not found' });
+    return;
+  }
+  res.json(outcome);
 });
 
 app.post('/api/agent-room/rooms', async (req, res) => {
@@ -1443,7 +1477,7 @@ app.post('/api/agent-room/message', async (req, res) => {
   }
 
   const latestRoom = getOrEnsureRoom(savedRoomId);
-  const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner);
+  const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner, latestRoom);
   res.json({
     userMessage: userEntry,
     replies: sanitizeMessagesForActor(newReplies, actor.name, actor.isOwner),
