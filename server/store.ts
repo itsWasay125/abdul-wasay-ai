@@ -274,9 +274,17 @@ export class Store {
         ? parsed.roomMembers
         : [{ name: 'Abdul Wasay', role: 'owner', lastSeenAt: now }];
 
+    const documents = Array.isArray(parsed.documents) ? parsed.documents : defaults.documents;
+    const chunks =
+      Array.isArray(parsed.chunks) && parsed.chunks.length > 0
+        ? parsed.chunks
+        : documents.flatMap((doc) => buildDocumentChunks(doc.id, doc.title, doc.content));
+
     this.state = {
       ...defaults,
       ...parsed,
+      documents,
+      chunks,
       emailConfig: { ...defaults.emailConfig, ...(parsed.emailConfig ?? {}) },
       emailLogs: Array.isArray(parsed.emailLogs) ? parsed.emailLogs : [],
       agentRoom: rooms.find((r) => r.id === DEFAULT_ROOM_ID)?.messages ?? legacyMessages,
@@ -388,31 +396,96 @@ export class Store {
   }
 
   private serializeForCloud(): string {
-    // Keep legacy agentRoom mirrored to default room without duplicating large payloads unnecessarily
-    const general = this.state.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
-    const stateToSave: AppState = {
+    // Avoid duplicating RAG chunks (rebuilt deterministically on load) and legacy agentRoom (derived from room-general)
+    const baseState: AppState = {
       ...this.state,
-      agentRoom: general ? general.messages.slice(-60) : [],
+      chunks: [],
+      agentRoom: [],
     };
-    let serialized = JSON.stringify(stateToSave);
-    // Stay safely under Upstash free-tier 1MB per-request limit by stripping base64 images if needed
-    if (serialized.length > 750_000) {
-      const compact: AppState = {
-        ...stateToSave,
-        sessions: stateToSave.sessions.slice(0, 60).map((s) => ({
-          ...s,
-          messages: s.messages.map((m) => (m.images ? { ...m, images: undefined } : m)),
+    let serialized = JSON.stringify(baseState);
+    if (Buffer.byteLength(serialized, 'utf8') <= 800_000) {
+      return serialized;
+    }
+
+    const trimRooms = (rooms: AgentRoom[], maxRooms: number, maxMsgs: number): AgentRoom[] => {
+      const def = rooms.find((r) => r.id === DEFAULT_ROOM_ID);
+      const others = rooms
+        .filter((r) => r.id !== DEFAULT_ROOM_ID)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, def ? Math.max(0, maxRooms - 1) : maxRooms);
+      const kept = def ? [def, ...others] : others.slice(0, maxRooms);
+      return kept.map((r) => ({ ...r, messages: r.messages.slice(-maxMsgs) }));
+    };
+
+    // Stage 1: strip heavy base64 images & trim history
+    let compact: AppState = {
+      ...baseState,
+      emailLogs: baseState.emailLogs.slice(0, 30),
+      sessions: baseState.sessions.slice(0, 50).map((s) => ({
+        ...s,
+        messages: s.messages.map((m) => (m.images ? { ...m, images: undefined } : m)),
+      })),
+      agentRooms: trimRooms(baseState.agentRooms, 60, 150),
+    };
+    serialized = JSON.stringify(compact);
+    if (Buffer.byteLength(serialized, 'utf8') <= 850_000) {
+      return serialized;
+    }
+
+    // Stage 2: tighter per-session / per-room / per-doc caps
+    compact = {
+      ...compact,
+      documents: compact.documents.map((d) =>
+        d.content.length > 50_000 ? { ...d, content: d.content.slice(0, 50_000) } : d,
+      ),
+      sessions: compact.sessions.slice(0, 30).map((s) => ({
+        ...s,
+        messages: s.messages.slice(-30),
+      })),
+      agentRooms: trimRooms(compact.agentRooms, 40, 80),
+    };
+    serialized = JSON.stringify(compact);
+
+    // Stage 3: hard guarantee safely under Upstash 1 MB limit
+    while (Buffer.byteLength(serialized, 'utf8') > 920_000 && compact.sessions.length > 0) {
+      compact = { ...compact, sessions: compact.sessions.slice(0, -1) };
+      serialized = JSON.stringify(compact);
+    }
+    while (Buffer.byteLength(serialized, 'utf8') > 920_000 && compact.agentRooms.length > 1) {
+      const def = compact.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
+      const others = compact.agentRooms.filter((r) => r.id !== DEFAULT_ROOM_ID).slice(0, -1);
+      compact = { ...compact, agentRooms: def ? [def, ...others] : others };
+      serialized = JSON.stringify(compact);
+    }
+    if (Buffer.byteLength(serialized, 'utf8') > 920_000 && compact.emailLogs.length > 0) {
+      compact = { ...compact, emailLogs: [] };
+      serialized = JSON.stringify(compact);
+    }
+    while (
+      Buffer.byteLength(serialized, 'utf8') > 920_000 &&
+      compact.agentRooms.some((r) => r.messages.length > 10)
+    ) {
+      compact = {
+        ...compact,
+        agentRooms: compact.agentRooms.map((r) => ({
+          ...r,
+          messages: r.messages.slice(-Math.max(10, Math.floor(r.messages.length / 2))),
         })),
-        agentRooms: (() => {
-          const def = stateToSave.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
-          const others = stateToSave.agentRooms
-            .filter((r) => r.id !== DEFAULT_ROOM_ID)
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-            .slice(0, 59);
-          const kept = def ? [def, ...others] : others.slice(0, 60);
-          return kept.map((r) => ({ ...r, messages: r.messages.slice(-200) }));
-        })(),
       };
+      serialized = JSON.stringify(compact);
+    }
+    for (const docCap of [20_000, 10_000, 4_000]) {
+      if (Buffer.byteLength(serialized, 'utf8') <= 920_000) break;
+      compact = {
+        ...compact,
+        documents: compact.documents.map((d) =>
+          d.content.length > docCap ? { ...d, content: d.content.slice(0, docCap) } : d,
+        ),
+      };
+      serialized = JSON.stringify(compact);
+    }
+    while (Buffer.byteLength(serialized, 'utf8') > 920_000 && compact.documents.length > 0) {
+      compact = { ...compact, documents: compact.documents.slice(0, -1) };
       serialized = JSON.stringify(compact);
     }
     return serialized;
@@ -436,18 +509,27 @@ export class Store {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
-      await fetch(`${this.kvUrl}/set/${this.kvKey}`, {
+      const payload = this.serializeForCloud();
+      const res = await fetch(`${this.kvUrl}/set/${this.kvKey}`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${this.kvToken}`,
           'Content-Type': 'text/plain',
         },
-        body: this.serializeForCloud(),
+        body: payload,
         signal: controller.signal,
       });
       clearTimeout(timer);
-    } catch {
-      // Non-fatal: local state still succeeded
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        console.error(
+          `[Store] Cloud KV save failed (HTTP ${res.status}, ${Buffer.byteLength(payload, 'utf8')} bytes): ${errBody.slice(0, 200)}`,
+        );
+      }
+    } catch (err) {
+      console.error(
+        `[Store] Cloud KV save error: ${err instanceof Error ? err.message : 'unknown error'}`,
+      );
     }
   }
 }

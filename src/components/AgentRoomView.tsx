@@ -670,6 +670,7 @@ export function AgentRoomView({
         { method: 'DELETE', skipAuth },
       );
       roomCacheRef.current.delete(roomId);
+      saveRoomSnapshot(userStorageKey, res.rooms, roomCacheRef.current);
       setRooms(res.rooms);
       if (activeRoomId === roomId) {
         setActiveRoomId(DEFAULT_ROOM_ID);
@@ -733,6 +734,9 @@ export function AgentRoomView({
     await apiRequest(`/api/agent-room?roomId=${encodeURIComponent(activeRoomId)}`, {
       method: 'DELETE',
     });
+    roomCacheRef.current.set(activeRoomId, []);
+    knownIdsRef.current = new Set();
+    saveRoomSnapshot(userStorageKey, rooms, roomCacheRef.current);
     setRoomMessages([]);
     if (activeRoomId === DEFAULT_ROOM_ID) {
       onMessagesChange([]);

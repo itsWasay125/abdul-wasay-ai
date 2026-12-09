@@ -155,6 +155,8 @@ export interface PublicGithubAccount {
   login: string;
   name: string;
   avatarUrl: string;
+  shared?: boolean;
+  connectedBy?: string;
 }
 
 export interface BootstrapResponse {

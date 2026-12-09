@@ -7,6 +7,8 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import {
   createAuthToken,
   createLifetimeInviteToken,
+  decryptSecret,
+  encryptSecret,
   extractBearerToken,
   getTokenInfo,
   isValidLifetimeInviteToken,
@@ -22,11 +24,14 @@ import {
   createRepoBranch,
   createRepoIssue,
   createRepoPullRequest,
+  downloadRepoArchive,
   getRepoBranches,
   getRepoCommits,
   getRepoContents,
   getRepoIssuesAndPrs,
   listGithubRepos,
+  pushRepoFiles,
+  resolveRepoArchiveDownload,
   toPublicGithubAccount,
   verifyGithubToken,
 } from './github.js';
@@ -89,9 +94,10 @@ function notifyOwnerOnKeyError(source: string, event: ProviderErrorEvent): void 
       detail: res.ok ? `Auto alert delivered (${res.id})` : res.error || 'Auto alert failed',
       createdAt: new Date().toISOString(),
     };
-    store.state.emailLogs.unshift(log);
-    store.state.emailLogs = store.state.emailLogs.slice(0, 50);
-    store.save();
+    void store.mutateAndSave(() => {
+      store.state.emailLogs.unshift(log);
+      store.state.emailLogs = store.state.emailLogs.slice(0, 50);
+    });
   });
 }
 
@@ -195,7 +201,7 @@ app.get('/api/bootstrap', (_req, res) => {
     sessions: isOwner
       ? store.state.sessions.filter((s) => s.ownerRole !== 'member')
       : store.state.sessions.filter(
-          (s) => s.ownerRole === 'member' && (s.memberName || 'Member') === userName,
+          (s) => s.ownerRole === 'member' && normName(s.memberName || 'Member') === normName(userName),
         ),
     memberSessions: isOwner
       ? store.state.sessions.filter((s) => s.ownerRole === 'member')
@@ -210,9 +216,7 @@ app.get('/api/bootstrap', (_req, res) => {
     agentRooms: summarizeRoomsForActor(store.state.agentRooms, actor),
     roomMembers: store.state.roomMembers,
     invites: isOwner ? store.state.invites.filter((i) => !i.revoked) : [],
-    githubAccount: toPublicGithubAccount(
-      store.state.githubAccounts?.[`${role}:${normName(userName)}`],
-    ),
+    githubAccount: getPublicGithubForResponse(res),
   });
 });
 
@@ -267,36 +271,25 @@ app.post('/api/chat', async (req, res) => {
       createdAt: new Date().toISOString(),
     }));
 
-  let session: ChatSession | undefined = sessionId
+  const existingSession: ChatSession | undefined = sessionId
     ? store.state.sessions.find(
         (s) =>
           s.id === sessionId &&
           (isOwner
             ? s.ownerRole !== 'member'
-            : s.ownerRole === 'member' && (s.memberName || 'Member') === userName),
+            : s.ownerRole === 'member' && normName(s.memberName || 'Member') === normName(userName)),
       )
     : undefined;
 
-  if (!session) {
-    const firstUserMsg = clientHistory.find((m) => m.role === 'user')?.content || message;
-    session = {
-      id: sessionId || `chat_${crypto.randomBytes(6).toString('hex')}`,
-      title: firstUserMsg.length > 46 ? `${firstUserMsg.slice(0, 46).trim()}...` : firstUserMsg,
-      personaId,
-      useRag,
-      messages: [...clientHistory],
-      updatedAt: new Date().toISOString(),
-      ownerRole: role,
-      memberName: isOwner ? undefined : userName,
-    };
-    store.state.sessions.unshift(session);
-  } else {
-    session.personaId = personaId;
-    session.useRag = useRag;
-    if (session.messages.length === 0 && clientHistory.length > 0) {
-      session.messages = [...clientHistory];
-    }
-  }
+  const firstUserMsg = clientHistory.find((m) => m.role === 'user')?.content || message;
+  const targetSessionId = existingSession?.id || sessionId || `chat_${crypto.randomBytes(6).toString('hex')}`;
+  const sessionTitle =
+    existingSession?.title ||
+    (firstUserMsg.length > 46 ? `${firstUserMsg.slice(0, 46).trim()}...` : firstUserMsg);
+  const priorHistory: ChatMessage[] =
+    existingSession && existingSession.messages.length > 0
+      ? [...existingSession.messages]
+      : [...clientHistory];
 
   const persona =
     store.state.personas.find((p) => p.id === personaId) ?? store.state.personas[0];
@@ -309,9 +302,6 @@ app.post('/api/chat', async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  const priorHistory = [...session.messages];
-  const targetSessionId = session.id;
-  const sessionTitle = session.title;
   const hits = useRag ? retrieveChunks(message, store.state.chunks, 4) : [];
 
   const result = await generateWithFailover(
@@ -343,7 +333,7 @@ app.post('/api/chat', async (req, res) => {
         s.id === targetSessionId &&
         (isOwner
           ? s.ownerRole !== 'member'
-          : s.ownerRole === 'member' && (s.memberName || 'Member') === userName),
+          : s.ownerRole === 'member' && normName(s.memberName || 'Member') === normName(userName)),
     );
     if (!latest) {
       latest = {
@@ -389,12 +379,13 @@ app.post('/api/chat', async (req, res) => {
 app.delete('/api/sessions/:id', async (req, res) => {
   const isOwner = (res.locals.role as AuthRole) === 'owner';
   const userName = (res.locals.userName as string) || 'Member';
-  store.state.sessions = store.state.sessions.filter((s) => {
-    if (s.id !== req.params.id) return true;
-    // Members can only delete their own sessions
-    return !isOwner && (s.ownerRole !== 'member' || (s.memberName || 'Member') !== userName);
+  await store.mutateAndSave(() => {
+    store.state.sessions = store.state.sessions.filter((s) => {
+      if (s.id !== req.params.id) return true;
+      // Members can only delete their own sessions
+      return !isOwner && (s.ownerRole !== 'member' || normName(s.memberName || 'Member') !== normName(userName));
+    });
   });
-  await store.saveAsync();
   res.json({ ok: true });
 });
 
@@ -425,9 +416,10 @@ app.post('/api/documents', async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  store.state.documents.unshift(doc);
-  store.state.chunks.push(...chunks);
-  await store.saveAsync();
+  await store.mutateAndSave(() => {
+    store.state.documents.unshift(doc);
+    store.state.chunks.push(...chunks);
+  });
 
   res.status(201).json({ document: doc });
 });
@@ -472,9 +464,10 @@ app.post('/api/documents/pdf', async (req, res) => {
       createdAt: new Date().toISOString(),
     };
 
-    store.state.documents.unshift(doc);
-    store.state.chunks.push(...chunks);
-    await store.saveAsync();
+    await store.mutateAndSave(() => {
+      store.state.documents.unshift(doc);
+      store.state.chunks.push(...chunks);
+    });
     res.status(201).json({ document: doc });
   } catch (err) {
     res.status(400).json({
@@ -486,9 +479,11 @@ app.post('/api/documents/pdf', async (req, res) => {
 });
 
 app.delete('/api/documents/:id', async (req, res) => {
-  store.state.documents = store.state.documents.filter((d) => d.id !== req.params.id);
-  store.state.chunks = store.state.chunks.filter((c) => c.documentId !== req.params.id);
-  await store.saveAsync();
+  const id = req.params.id;
+  await store.mutateAndSave(() => {
+    store.state.documents = store.state.documents.filter((d) => d.id !== id);
+    store.state.chunks = store.state.chunks.filter((c) => c.documentId !== id);
+  });
   res.json({ ok: true });
 });
 
@@ -502,7 +497,7 @@ app.post('/api/documents/search', (req, res) => {
 });
 
 // --- Personas / AI Modes ---
-app.post('/api/personas', (req, res) => {
+app.post('/api/personas', async (req, res) => {
   const name = String(req.body?.name ?? '').trim();
   const description = String(req.body?.description ?? '').trim();
   const systemPrompt = String(req.body?.systemPrompt ?? '').trim();
@@ -519,19 +514,22 @@ app.post('/api/personas', (req, res) => {
     systemPrompt,
   };
 
-  store.state.personas.push(persona);
-  store.save();
+  await store.mutateAndSave(() => {
+    store.state.personas.push(persona);
+  });
   res.status(201).json({ persona });
 });
 
-app.delete('/api/personas/:id', (req, res) => {
-  const target = store.state.personas.find((p) => p.id === req.params.id);
+app.delete('/api/personas/:id', async (req, res) => {
+  const id = req.params.id;
+  const target = store.state.personas.find((p) => p.id === id);
   if (target?.builtIn) {
     res.status(400).json({ error: 'Built-in modes cannot be deleted' });
     return;
   }
-  store.state.personas = store.state.personas.filter((p) => p.id !== req.params.id);
-  store.save();
+  await store.mutateAndSave(() => {
+    store.state.personas = store.state.personas.filter((p) => p.id !== id);
+  });
   res.json({ ok: true });
 });
 
@@ -563,14 +561,17 @@ app.post('/api/workflows', async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  store.state.workflows.unshift(wf);
-  await store.saveAsync();
+  await store.mutateAndSave(() => {
+    store.state.workflows.unshift(wf);
+  });
   res.status(201).json({ workflow: wf });
 });
 
 app.delete('/api/workflows/:id', async (req, res) => {
-  store.state.workflows = store.state.workflows.filter((w) => w.id !== req.params.id);
-  await store.saveAsync();
+  const id = req.params.id;
+  await store.mutateAndSave(() => {
+    store.state.workflows = store.state.workflows.filter((w) => w.id !== id);
+  });
   res.json({ ok: true });
 });
 
@@ -650,31 +651,37 @@ app.post('/api/workflows/:id/run', async (req, res) => {
 
 // --- Free LLM Providers ---
 app.patch('/api/providers/:id', async (req, res) => {
-  const provider = store.state.providers.find((p) => p.id === req.params.id);
-  if (!provider) {
-    res.status(404).json({ error: 'Provider not found' });
-    return;
-  }
-
-  if (typeof req.body?.model === 'string' && req.body.model.trim()) {
-    provider.model = req.body.model.trim();
-  }
+  const id = req.params.id;
   if (typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()) {
     if (!isSafeHttpUrl(req.body.baseUrl.trim())) {
       res.status(400).json({ error: 'Invalid provider endpoint URL' });
       return;
     }
-    provider.baseUrl = req.body.baseUrl.trim();
-  }
-  if (typeof req.body?.apiKey === 'string') {
-    provider.apiKey = req.body.apiKey.trim();
-  }
-  if (typeof req.body?.enabled === 'boolean') {
-    provider.enabled = req.body.enabled;
   }
 
-  await store.saveAsync();
-  res.json({ provider: toPublicProvider(provider) });
+  const updated = await store.mutateAndSave(() => {
+    const provider = store.state.providers.find((p) => p.id === id);
+    if (!provider) return null;
+    if (typeof req.body?.model === 'string' && req.body.model.trim()) {
+      provider.model = req.body.model.trim();
+    }
+    if (typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()) {
+      provider.baseUrl = req.body.baseUrl.trim();
+    }
+    if (typeof req.body?.apiKey === 'string') {
+      provider.apiKey = req.body.apiKey.trim();
+    }
+    if (typeof req.body?.enabled === 'boolean') {
+      provider.enabled = req.body.enabled;
+    }
+    return provider;
+  });
+
+  if (!updated) {
+    res.status(404).json({ error: 'Provider not found' });
+    return;
+  }
+  res.json({ provider: toPublicProvider(updated) });
 });
 
 app.post('/api/providers', async (req, res) => {
@@ -692,33 +699,37 @@ app.post('/api/providers', async (req, res) => {
     return;
   }
 
-  const provider: LlmProvider = {
-    id: `prov_${crypto.randomBytes(5).toString('hex')}`,
-    name,
-    baseUrl,
-    model,
-    apiKey,
-    enabled: true,
-    priority: store.state.providers.length + 1,
-    signupUrl: '',
-    lastStatus: 'untested',
-    lastLatencyMs: null,
-    lastError: null,
-  };
-
-  store.state.providers.push(provider);
-  await store.saveAsync();
+  const provider = await store.mutateAndSave(() => {
+    const created: LlmProvider = {
+      id: `prov_${crypto.randomBytes(5).toString('hex')}`,
+      name,
+      baseUrl,
+      model,
+      apiKey,
+      enabled: true,
+      priority: store.state.providers.length + 1,
+      signupUrl: '',
+      lastStatus: 'untested',
+      lastLatencyMs: null,
+      lastError: null,
+    };
+    store.state.providers.push(created);
+    return created;
+  });
   res.status(201).json({ provider: toPublicProvider(provider) });
 });
 
 app.delete('/api/providers/:id', async (req, res) => {
-  store.state.providers = store.state.providers.filter((p) => p.id !== req.params.id);
-  await store.saveAsync();
+  const id = req.params.id;
+  await store.mutateAndSave(() => {
+    store.state.providers = store.state.providers.filter((p) => p.id !== id);
+  });
   res.json({ ok: true });
 });
 
 app.post('/api/providers/:id/test', async (req, res) => {
-  const provider = store.state.providers.find((p) => p.id === req.params.id);
+  const id = req.params.id;
+  const provider = store.state.providers.find((p) => p.id === id);
   if (!provider) {
     res.status(404).json({ error: 'Provider not found' });
     return;
@@ -732,8 +743,17 @@ app.post('/api/providers/:id/test', async (req, res) => {
       error: result.message,
     });
   }
-  await store.saveAsync();
-  res.json({ ...result, provider: toPublicProvider(provider) });
+  const saved = await store.mutateAndSave(() => {
+    const fresh = store.state.providers.find((p) => p.id === id);
+    if (fresh) {
+      fresh.lastStatus = provider.lastStatus;
+      fresh.lastLatencyMs = provider.lastLatencyMs;
+      fresh.lastError = provider.lastError;
+      return fresh;
+    }
+    return provider;
+  });
+  res.json({ ...result, provider: toPublicProvider(saved) });
 });
 
 // --- Email (Resend API + Gmail/Custom SMTP) ---
@@ -745,27 +765,28 @@ app.get('/api/email/config', (_req, res) => {
 });
 
 app.patch('/api/email/config', async (req, res) => {
-  const cfg = store.state.emailConfig;
-  if (req.body?.provider === 'resend' || req.body?.provider === 'smtp') {
-    cfg.provider = req.body.provider;
-  }
-  if (typeof req.body?.fromEmail === 'string') cfg.fromEmail = req.body.fromEmail.trim();
-  if (typeof req.body?.resendApiKey === 'string') cfg.resendApiKey = req.body.resendApiKey.trim();
-  if (typeof req.body?.smtpHost === 'string') cfg.smtpHost = req.body.smtpHost.trim();
-  if (req.body?.smtpPort !== undefined) {
-    const port = Number(req.body.smtpPort);
-    if (Number.isFinite(port) && port > 0 && port <= 65535) cfg.smtpPort = port;
-  }
-  if (typeof req.body?.smtpUser === 'string') cfg.smtpUser = req.body.smtpUser.trim();
-  if (typeof req.body?.smtpPass === 'string') cfg.smtpPass = req.body.smtpPass.trim();
-  if (typeof req.body?.ownerAlertEmail === 'string') {
-    cfg.ownerAlertEmail = req.body.ownerAlertEmail.trim();
-  }
-  if (typeof req.body?.alertOnKeyError === 'boolean') {
-    cfg.alertOnKeyError = req.body.alertOnKeyError;
-  }
-
-  await store.saveAsync();
+  const cfg = await store.mutateAndSave(() => {
+    const c = store.state.emailConfig;
+    if (req.body?.provider === 'resend' || req.body?.provider === 'smtp') {
+      c.provider = req.body.provider;
+    }
+    if (typeof req.body?.fromEmail === 'string') c.fromEmail = req.body.fromEmail.trim();
+    if (typeof req.body?.resendApiKey === 'string') c.resendApiKey = req.body.resendApiKey.trim();
+    if (typeof req.body?.smtpHost === 'string') c.smtpHost = req.body.smtpHost.trim();
+    if (req.body?.smtpPort !== undefined) {
+      const port = Number(req.body.smtpPort);
+      if (Number.isFinite(port) && port > 0 && port <= 65535) c.smtpPort = port;
+    }
+    if (typeof req.body?.smtpUser === 'string') c.smtpUser = req.body.smtpUser.trim();
+    if (typeof req.body?.smtpPass === 'string') c.smtpPass = req.body.smtpPass.trim();
+    if (typeof req.body?.ownerAlertEmail === 'string') {
+      c.ownerAlertEmail = req.body.ownerAlertEmail.trim();
+    }
+    if (typeof req.body?.alertOnKeyError === 'boolean') {
+      c.alertOnKeyError = req.body.alertOnKeyError;
+    }
+    return c;
+  });
   res.json({ emailConfig: toPublicEmailConfig(cfg) });
 });
 
@@ -826,9 +847,10 @@ app.post('/api/email/send', async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  store.state.emailLogs.unshift(log);
-  store.state.emailLogs = store.state.emailLogs.slice(0, 50);
-  await store.saveAsync();
+  await store.mutateAndSave(() => {
+    store.state.emailLogs.unshift(log);
+    store.state.emailLogs = store.state.emailLogs.slice(0, 50);
+  });
 
   if (!sent.ok) {
     res.status(400).json({ error: sent.error || 'Email send failed', log });
@@ -1046,9 +1068,10 @@ app.post('/api/invites', async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
-  store.state.invites.unshift(invite);
-  store.state.invites = store.state.invites.slice(0, 200);
-  await store.saveAsync();
+  await store.mutateAndSave(() => {
+    store.state.invites.unshift(invite);
+    store.state.invites = store.state.invites.slice(0, 200);
+  });
 
   const link = `${origin.replace(/\/$/, '')}/?invite=${invite.token}`;
   let emailStatus: string | null = null;
@@ -1074,9 +1097,11 @@ app.post('/api/invites', async (req, res) => {
 });
 
 app.delete('/api/invites/:id', async (req, res) => {
-  const target = store.state.invites.find((i) => i.id === req.params.id);
-  if (target) target.revoked = true;
-  await store.saveAsync();
+  const id = req.params.id;
+  await store.mutateAndSave(() => {
+    const target = store.state.invites.find((i) => i.id === id);
+    if (target) target.revoked = true;
+  });
   res.json({ ok: true });
 });
 
@@ -1230,8 +1255,6 @@ app.post('/api/agent-room/rooms', async (req, res) => {
   const type = req.body?.type === 'dm' ? 'dm' : 'group';
   const now = new Date().toISOString();
 
-  upsertParticipant(store.state.roomMembers, actor.name, actor.role);
-
   if (type === 'dm') {
     const targetUser = String(req.body?.targetUser ?? '').trim().slice(0, 40);
     if (!targetUser || normName(targetUser) === normName(actor.name)) {
@@ -1252,7 +1275,7 @@ app.post('/api/agent-room/rooms', async (req, res) => {
         return {
           status: 200,
           roomId: existing.id,
-          messages: sanitizeMessagesForActor(existing.messages, actor.name, actor.isOwner),
+          messages: sanitizeMessagesForActor(existing.messages, actor.name, actor.isOwner, existing),
           rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
           participants: [...store.state.roomMembers],
         };
@@ -1266,7 +1289,7 @@ app.post('/api/agent-room/rooms', async (req, res) => {
         createdAt: now,
         updatedAt: now,
         dmParticipants: [actor.name, targetUser],
-        participants: [{ name: actor.name, role: actor.role, lastSeenAt: now }],
+        participants: [{ name: actor.name, role: actor.role, lastSeenAt: now, joinedAt: now }],
         messages: [],
       };
       store.state.agentRooms.push(dmRoom);
@@ -1313,7 +1336,7 @@ app.post('/api/agent-room/rooms', async (req, res) => {
     createdAt: now,
     updatedAt: now,
     allowedUsers,
-    participants: [{ name: actor.name, role: actor.role, lastSeenAt: now }],
+    participants: [{ name: actor.name, role: actor.role, lastSeenAt: now, joinedAt: now }],
     messages: [
       {
         id: `sys_${crypto.randomBytes(5).toString('hex')}`,
@@ -1331,7 +1354,7 @@ app.post('/api/agent-room/rooms', async (req, res) => {
     store.state.agentRooms = trimRoomsPreservingDefault(store.state.agentRooms);
     return {
       roomId: newRoom.id,
-      messages: sanitizeMessagesForActor(newRoom.messages, actor.name, actor.isOwner),
+      messages: sanitizeMessagesForActor(newRoom.messages, actor.name, actor.isOwner, newRoom),
       rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
       participants: [...store.state.roomMembers],
     };
@@ -1432,22 +1455,50 @@ app.post('/api/agent-room/message', async (req, res) => {
 
   // Persist user message immediately via serialized read-modify-write so concurrent sends never overwrite each other
   const isRestricted = Boolean(visibleTo || (hiddenFrom && hiddenFrom.length > 0));
+  const isContextMessageSafeForAudience = (m: AgentRoomMessage): boolean => {
+    const mHasVisible = Boolean(m.visibleTo && m.visibleTo.length > 0);
+    const mHasHidden = Boolean(m.hiddenFrom && m.hiddenFrom.length > 0);
+    if (!mHasVisible && !mHasHidden) return true;
+    // Public reply must never include any restricted message
+    if (!isRestricted) return false;
+    // visibleTo reply: every recipient in the new audience must be allowed to see `m`
+    if (visibleTo && visibleTo.length > 0) {
+      return visibleTo.every((recipient) => canSeeMessage(m, recipient));
+    }
+    // hiddenFrom reply: cannot include visibleTo-restricted messages, and any user hidden from `m` must also be hidden from this reply
+    if (hiddenFrom && hiddenFrom.length > 0) {
+      if (mHasVisible) return false;
+      const hiddenSet = new Set(hiddenFrom.map(normName));
+      return (m.hiddenFrom ?? []).every((u) => hiddenSet.has(normName(u)));
+    }
+    return false;
+  };
+
   const { savedRoomId, contextHistory } = await store.mutateAndSave(() => {
     const t = store.state.agentRooms.find((r) => r.id === requestedRoomId);
     const active = t && canAccessRoom(t, actor) ? t : getOrEnsureRoom(DEFAULT_ROOM_ID);
     upsertParticipant(store.state.roomMembers, actor.name, actor.role);
     upsertParticipant(active.participants, actor.name, actor.role);
+    const savedAt = new Date().toISOString();
     userEntry.roomId = active.id;
+    // Stamp createdAt after upsertParticipant so a member's own first message is never filtered out by joinedAt
+    userEntry.createdAt = savedAt;
+
+    // Enforce History: New only (shareHistory: false) in LLM context as well as UI
+    let minCreatedAt: string | null = null;
+    if (active.shareHistory === false && !actor.isOwner) {
+      const part = active.participants.find((p) => normName(p.name) === normName(actor.name));
+      minCreatedAt = part?.joinedAt || savedAt;
+    }
 
     // Build context from prior messages only (exclude current userEntry so it is never duplicated,
-    // and never leak private visibleTo/hiddenFrom messages into a public AI reply)
+    // enforce joinedAt cutoff when shareHistory is false, and never leak private messages across audiences)
     const history: ChatMessage[] = active.messages
       .filter((m) => {
         if (m.senderType === 'system' || m.id === userEntry.id) return false;
         if (!canSeeMessage(m, actor.name)) return false;
-        if (!isRestricted && ((m.visibleTo && m.visibleTo.length > 0) || (m.hiddenFrom && m.hiddenFrom.length > 0))) {
-          return false;
-        }
+        if (minCreatedAt && m.createdAt < minCreatedAt) return false;
+        if (!isContextMessageSafeForAudience(m)) return false;
         return true;
       })
       .slice(-24)
@@ -1462,7 +1513,7 @@ app.post('/api/agent-room/message', async (req, res) => {
       }));
 
     active.messages = mergeMessagesById(active.messages, [userEntry]);
-    active.updatedAt = now;
+    active.updatedAt = savedAt;
     return { savedRoomId: active.id, contextHistory: history };
   });
 
@@ -1534,21 +1585,51 @@ app.delete('/api/agent-room', async (req, res) => {
   res.json({ ok: true, roomId: clearedId });
 });
 
-// --- Per-User GitHub & Git Repository Integration ---
+// --- Workspace & Per-User GitHub & Git Repository Integration ---
 function getGithubUserKey(res: Response): string {
   const role = (res.locals.role as AuthRole) || 'member';
   const name = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
   return `${role}:${normName(name)}`;
 }
 
+function resolveGithubAccount(res: Response): {
+  account: NonNullable<typeof store.state.githubAccounts>[string] | null;
+  shared: boolean;
+} {
+  const accounts = store.state.githubAccounts;
+  if (!accounts) return { account: null, shared: false };
+
+  const ownKey = getGithubUserKey(res);
+  const own = accounts[ownKey];
+  if (own?.token) {
+    return { account: own, shared: false };
+  }
+
+  // Share the workspace owner's connected GitHub account with all joined members
+  const ownerEntry = Object.entries(accounts).find(
+    ([k, v]) => k.startsWith('owner:') && Boolean(v?.token),
+  );
+  if (ownerEntry?.[1]) {
+    return { account: ownerEntry[1], shared: true };
+  }
+
+  return { account: null, shared: false };
+}
+
+function getPublicGithubForResponse(res: Response) {
+  const { account, shared } = resolveGithubAccount(res);
+  return toPublicGithubAccount(account, { shared });
+}
+
 function getUserGithubToken(res: Response): string | null {
-  const acc = store.state.githubAccounts?.[getGithubUserKey(res)];
-  return acc?.token?.trim() || null;
+  const { account } = resolveGithubAccount(res);
+  if (!account?.token) return null;
+  const plain = decryptSecret(account.token).trim();
+  return plain || null;
 }
 
 app.get('/api/github/status', (_req, res) => {
-  const acc = store.state.githubAccounts?.[getGithubUserKey(res)];
-  res.json({ account: toPublicGithubAccount(acc) });
+  res.json({ account: getPublicGithubForResponse(res) });
 });
 
 app.post('/api/github/connect', async (req, res) => {
@@ -1558,13 +1639,20 @@ app.post('/api/github/connect', async (req, res) => {
     return;
   }
   try {
-    const account = await verifyGithubToken(token);
+    const verified = await verifyGithubToken(token);
     const key = getGithubUserKey(res);
+    const role = (res.locals.role as AuthRole) || 'member';
+    const userName = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
+    const encryptedAccount = {
+      ...verified,
+      token: encryptSecret(verified.token),
+      connectedBy: userName,
+    };
     await store.mutateAndSave(() => {
       if (!store.state.githubAccounts) store.state.githubAccounts = {};
-      store.state.githubAccounts[key] = account;
+      store.state.githubAccounts[key] = encryptedAccount;
     });
-    res.json({ account: toPublicGithubAccount(account) });
+    res.json({ account: toPublicGithubAccount(encryptedAccount, { shared: false }) });
   } catch (err) {
     res.status(400).json({
       error: err instanceof Error ? `GitHub auth failed: ${err.message}` : 'Invalid GitHub token',
@@ -1577,7 +1665,7 @@ app.delete('/api/github/disconnect', async (_req, res) => {
   await store.mutateAndSave(() => {
     if (store.state.githubAccounts) delete store.state.githubAccounts[key];
   });
-  res.json({ account: toPublicGithubAccount(null) });
+  res.json({ account: getPublicGithubForResponse(res) });
 });
 
 app.get('/api/github/repos', async (_req, res) => {
@@ -1633,11 +1721,93 @@ app.get('/api/github/repo/:owner/:repo/overview', async (req, res) => {
     res.json({
       branches,
       commits,
+      latestPush: commits[0] ?? null,
       entries: contents.kind === 'dir' ? contents.entries : [],
       issues,
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to load repo overview' });
+  }
+});
+
+app.get('/api/github/repo/:owner/:repo/download', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const branch = typeof req.query.branch === 'string' && req.query.branch ? req.query.branch : 'main';
+  const safeRepo = repo.replace(/[^a-zA-Z0-9._-]/g, '_') || 'repo';
+  const safeBranch = branch.replace(/[^a-zA-Z0-9._-]/g, '_') || 'main';
+  const filename = `${safeRepo}-${safeBranch}.zip`;
+
+  try {
+    // Vercel-optimized mode: return GitHub's temporary signed codeload URL when available to bypass the 4.5 MB serverless limit
+    if (req.query.mode === 'url') {
+      const resolved = await resolveRepoArchiveDownload(token, owner, repo, branch);
+      if (resolved.kind === 'redirect') {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ mode: 'redirect', url: resolved.url, filename });
+        return;
+      }
+      res.setHeader('Content-Type', resolved.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(resolved.buffer);
+      return;
+    }
+
+    const { buffer, contentType } = await downloadRepoArchive(token, owner, repo, branch);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buffer);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to download repository' });
+  }
+});
+
+app.post('/api/github/repo/:owner/:repo/push', async (req, res) => {
+  const token = getUserGithubToken(res);
+  if (!token) {
+    res.status(401).json({ error: 'Connect your GitHub account first' });
+    return;
+  }
+  const { owner, repo } = req.params;
+  const branch = String(req.body?.branch ?? 'main').trim() || 'main';
+  const message = String(req.body?.message ?? '').trim();
+  const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+  if (!message) {
+    res.status(400).json({ error: 'Commit message is required' });
+    return;
+  }
+  const files: Array<{ path: string; content: string; encoding?: 'utf8' | 'base64' }> = rawFiles
+    .slice(0, 50)
+    .filter(
+      (f: unknown): f is { path: string; content: string; encoding?: 'utf8' | 'base64' } =>
+        typeof f === 'object' &&
+        f !== null &&
+        typeof (f as { path?: unknown }).path === 'string' &&
+        (f as { path: string }).path.trim().length > 0 &&
+        typeof (f as { content?: unknown }).content === 'string',
+    )
+    .map((f: { path: string; content: string; encoding?: 'utf8' | 'base64' }) => ({
+      path: f.path.trim(),
+      content: f.content,
+      encoding: f.encoding === 'base64' ? 'base64' : 'utf8',
+    }));
+
+  if (files.length === 0) {
+    res.status(400).json({ error: 'Provide at least one file to push' });
+    return;
+  }
+
+  try {
+    const push = await pushRepoFiles(token, { owner, repo, branch, message, files });
+    res.status(201).json({ push });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Push failed' });
   }
 });
 

@@ -13,8 +13,37 @@ const MEMBER_PASSWORD = (process.env.MEMBER_PASSWORD || '').trim();
 const AUTH_SECRET =
   process.env.AUTH_SECRET ||
   crypto.createHash('sha256').update(`aw-ai-secret:${OWNER_PASSWORD}`).digest('hex');
+const ENC_KEY = crypto.createHash('sha256').update(`aw-ai-enc:${AUTH_SECRET}`).digest();
+const ENC_PREFIX = 'enc:v1:';
 
 const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+
+export function encryptSecret(plaintext: string): string {
+  if (!plaintext) return '';
+  if (plaintext.startsWith(ENC_PREFIX)) return plaintext;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ENC_PREFIX}${iv.toString('base64url')}:${tag.toString('base64url')}:${encrypted.toString('base64url')}`;
+}
+
+export function decryptSecret(stored: string | null | undefined): string {
+  if (!stored) return '';
+  if (!stored.startsWith(ENC_PREFIX)) return stored;
+  try {
+    const parts = stored.slice(ENC_PREFIX.length).split(':');
+    if (parts.length !== 3) return '';
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const ciphertext = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 function safeEqual(aStr: string, bStr: string): boolean {
   const a = Buffer.from(aStr);

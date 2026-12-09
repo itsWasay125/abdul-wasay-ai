@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   BookOpen,
   ChevronRight,
+  Download,
   ExternalLink,
   FileCode2,
   Folder,
@@ -16,8 +17,10 @@ import {
   Search,
   Sparkles,
   Unplug,
+  Upload,
+  Users,
 } from 'lucide-react';
-import { apiRequest } from '../api';
+import { apiRequest, getOwnerToken } from '../api';
 import { MarkdownText } from './MarkdownText';
 import type { KnowledgeDocument, PublicGithubAccount } from '../types';
 
@@ -31,6 +34,7 @@ interface GithubRepo {
   language: string;
   defaultBranch: string;
   updatedAt: string;
+  pushedAt?: string;
   htmlUrl: string;
 }
 
@@ -67,6 +71,24 @@ interface RepoIssue {
   htmlUrl: string;
 }
 
+interface OpenRepoFile {
+  name: string;
+  path: string;
+  sha?: string;
+  content: string;
+  isNew?: boolean;
+  isBinary?: boolean;
+  tooLarge?: boolean;
+  readOnly?: boolean;
+}
+
+interface StagedPushFile {
+  path: string;
+  content: string;
+  encoding: 'base64';
+  size: number;
+}
+
 interface GitHubViewProps {
   account: PublicGithubAccount;
   onAccountChange: (acc: PublicGithubAccount) => void;
@@ -74,6 +96,26 @@ interface GitHubViewProps {
 }
 
 type RepoTab = 'files' | 'commits' | 'branches' | 'issues';
+
+function formatShortDateTime(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHubViewProps) {
   const [tokenInput, setTokenInput] = useState('');
@@ -87,41 +129,62 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
 
   const [branches, setBranches] = useState<RepoBranch[]>([]);
   const [commits, setCommits] = useState<RepoCommit[]>([]);
+  const [latestPush, setLatestPush] = useState<RepoCommit | null>(null);
   const [entries, setEntries] = useState<RepoEntry[]>([]);
   const [issues, setIssues] = useState<RepoIssue[]>([]);
   const [currentPath, setCurrentPath] = useState('');
   const [loadingOverview, setLoadingOverview] = useState(false);
 
   // Active file editor
-  const [openFile, setOpenFile] = useState<{
-    name: string;
-    path: string;
-    sha?: string;
-    content: string;
-    isNew?: boolean;
-  } | null>(null);
+  const [openFile, setOpenFile] = useState<OpenRepoFile | null>(null);
   const [commitMsg, setCommitMsg] = useState('');
   const [committing, setCommitting] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiOutput, setAiOutput] = useState<string | null>(null);
   const [indexingRag, setIndexingRag] = useState(false);
 
-  // Creation forms
+  // Download & Push files
+  const [downloadingRepo, setDownloadingRepo] = useState(false);
+  const [showPushPanel, setShowPushPanel] = useState(false);
+  const [pushFolder, setPushFolder] = useState('');
+  const [pushMessage, setPushMessage] = useState('');
+  const [stagedFiles, setStagedFiles] = useState<StagedPushFile[]>([]);
+  const [pushingFiles, setPushingFiles] = useState(false);
+
+  // Creation forms + loading states
   const [showNewRepo, setShowNewRepo] = useState(false);
   const [newRepoName, setNewRepoName] = useState('');
   const [newRepoDesc, setNewRepoDesc] = useState('');
   const [newRepoPrivate, setNewRepoPrivate] = useState(true);
+  const [creatingRepo, setCreatingRepo] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
 
   const [newBranchName, setNewBranchName] = useState('');
+  const [creatingBranch, setCreatingBranch] = useState(false);
   const [issueTitle, setIssueTitle] = useState('');
   const [issueBody, setIssueBody] = useState('');
+  const [creatingIssue, setCreatingIssue] = useState(false);
   const [prTitle, setPrTitle] = useState('');
   const [prHead, setPrHead] = useState('');
   const [prBase, setPrBase] = useState('');
   const [prBody, setPrBody] = useState('');
+  const [creatingPr, setCreatingPr] = useState(false);
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Request-ID & abort guards so rapid repo/branch switching never applies stale responses
+  const overviewReqIdRef = useRef(0);
+  const overviewAbortRef = useRef<AbortController | null>(null);
+  const pathReqIdRef = useRef(0);
+  const pathAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      overviewAbortRef.current?.abort();
+      pathAbortRef.current?.abort();
+    };
+  }, []);
 
   const loadRepos = useCallback(async () => {
     setLoadingRepos(true);
@@ -145,61 +208,113 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
     }
   }, [account.connected, loadRepos]);
 
-  const loadOverview = useCallback(async (repo: GithubRepo, targetBranch: string) => {
-    setLoadingOverview(true);
-    setError(null);
-    setOpenFile(null);
-    setAiOutput(null);
-    setCurrentPath('');
-    try {
-      const res = await apiRequest<{
-        branches: RepoBranch[];
-        commits: RepoCommit[];
-        entries: RepoEntry[];
-        issues: RepoIssue[];
-      }>(
-        `/api/github/repo/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/overview?branch=${encodeURIComponent(targetBranch)}`,
-      );
-      setBranches(res.branches);
-      setCommits(res.commits);
-      setEntries(res.entries);
-      setIssues(res.issues);
-      setPrBase(targetBranch);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load repository');
-    } finally {
-      setLoadingOverview(false);
-    }
-  }, []);
+  const loadOverview = useCallback(
+    async (repo: GithubRepo, targetBranch: string, opts?: { preserveEditor?: boolean }) => {
+      const reqId = ++overviewReqIdRef.current;
+      overviewAbortRef.current?.abort();
+      const controller = new AbortController();
+      overviewAbortRef.current = controller;
+
+      if (!opts?.preserveEditor) {
+        pathReqIdRef.current += 1;
+        pathAbortRef.current?.abort();
+        setLoadingOverview(true);
+        setOpenFile(null);
+        setAiOutput(null);
+        setCurrentPath('');
+      }
+      setError(null);
+
+      try {
+        const res = await apiRequest<{
+          branches: RepoBranch[];
+          commits: RepoCommit[];
+          latestPush?: RepoCommit | null;
+          entries: RepoEntry[];
+          issues: RepoIssue[];
+        }>(
+          `/api/github/repo/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.name)}/overview?branch=${encodeURIComponent(targetBranch)}`,
+          { signal: controller.signal },
+        );
+        if (reqId !== overviewReqIdRef.current) return;
+        setBranches(res.branches);
+        setCommits(res.commits);
+        setLatestPush(res.latestPush ?? res.commits[0] ?? null);
+        if (!opts?.preserveEditor) {
+          setEntries(res.entries);
+        }
+        setIssues(res.issues);
+        setPrBase(targetBranch);
+      } catch (err) {
+        if (controller.signal.aborted || reqId !== overviewReqIdRef.current) return;
+        setError(err instanceof Error ? err.message : 'Failed to load repository');
+      } finally {
+        if (reqId === overviewReqIdRef.current && !opts?.preserveEditor) {
+          setLoadingOverview(false);
+        }
+      }
+    },
+    [],
+  );
 
   function selectRepo(repo: GithubRepo) {
+    pathReqIdRef.current += 1;
+    pathAbortRef.current?.abort();
     setSelectedRepo(repo);
     setBranch(repo.defaultBranch || 'main');
+    setBranches([]);
+    setCommits([]);
+    setLatestPush(null);
+    setEntries([]);
+    setIssues([]);
     setTab('files');
     setNotice(null);
+    setError(null);
+    setNewBranchName('');
+    setIssueTitle('');
+    setIssueBody('');
+    setPrTitle('');
+    setPrHead('');
+    setPrBody('');
+    setShowPushPanel(false);
+    setStagedFiles([]);
+    setPushMessage('');
+    setPushFolder('');
     void loadOverview(repo, repo.defaultBranch || 'main');
   }
 
-  async function openPath(targetPath: string) {
+  async function openPath(targetPath: string, opts?: { keepOpenFile?: boolean }) {
     if (!selectedRepo) return;
+    const reqId = ++pathReqIdRef.current;
+    pathAbortRef.current?.abort();
+    const controller = new AbortController();
+    pathAbortRef.current = controller;
+
     setError(null);
-    setAiOutput(null);
+    if (!opts?.keepOpenFile) {
+      setAiOutput(null);
+    }
     try {
       const res = await apiRequest<
         | { kind: 'dir'; entries: RepoEntry[] }
-        | { kind: 'file'; file: { name: string; path: string; sha: string; content: string } }
+        | { kind: 'file'; file: OpenRepoFile }
       >(
         `/api/github/repo/${encodeURIComponent(selectedRepo.owner)}/${encodeURIComponent(selectedRepo.name)}/contents?path=${encodeURIComponent(targetPath)}&branch=${encodeURIComponent(branch)}`,
+        { signal: controller.signal },
       );
+      if (reqId !== pathReqIdRef.current) return;
       if (res.kind === 'dir') {
         setCurrentPath(targetPath);
         setEntries(res.entries);
-        setOpenFile(null);
+        if (!opts?.keepOpenFile) {
+          setOpenFile(null);
+        }
       } else {
         setOpenFile(res.file);
         setCommitMsg(`Update ${res.file.name}`);
       }
     } catch (err) {
+      if (controller.signal.aborted || reqId !== pathReqIdRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to open path');
     }
   }
@@ -226,6 +341,8 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
   }
 
   async function handleDisconnect() {
+    if (disconnecting) return;
+    setDisconnecting(true);
     setError(null);
     try {
       const res = await apiRequest<{ account: PublicGithubAccount }>('/api/github/disconnect', {
@@ -235,12 +352,15 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       setNotice('GitHub disconnected');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Disconnect failed');
+    } finally {
+      setDisconnecting(false);
     }
   }
 
   async function handleCreateRepo(e: FormEvent) {
     e.preventDefault();
-    if (!newRepoName.trim()) return;
+    if (!newRepoName.trim() || creatingRepo) return;
+    setCreatingRepo(true);
     setError(null);
     try {
       const res = await apiRequest<{ repo: GithubRepo }>('/api/github/repos', {
@@ -259,12 +379,146 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       setNotice(`Created repository ${res.repo.fullName}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create repository');
+    } finally {
+      setCreatingRepo(false);
+    }
+  }
+
+  async function handleDownloadRepo() {
+    if (!selectedRepo || downloadingRepo) return;
+    setDownloadingRepo(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const token = getOwnerToken();
+      const safeBranch = branch.replace(/[^a-zA-Z0-9._-]/g, '_') || 'main';
+      const fallbackFilename = `${selectedRepo.name}-${safeBranch}.zip`;
+      const res = await fetch(
+        `/api/github/repo/${encodeURIComponent(selectedRepo.owner)}/${encodeURIComponent(selectedRepo.name)}/download?branch=${encodeURIComponent(branch)}&mode=url`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        },
+      );
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `Download failed (${res.status})`);
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        const data = (await res.json()) as { mode?: string; url?: string; filename?: string };
+        if (data.mode === 'redirect' && data.url) {
+          const a = document.createElement('a');
+          a.href = data.url;
+          a.download = data.filename || fallbackFilename;
+          a.rel = 'noreferrer';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setNotice(`Started direct download for ${data.filename || fallbackFilename}`);
+          return;
+        }
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fallbackFilename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setNotice(`Downloaded ${fallbackFilename}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setDownloadingRepo(false);
+    }
+  }
+
+  async function handleStagePushFiles(e: ChangeEvent<HTMLInputElement>) {
+    const fileList = Array.from(e.target.files ?? []).slice(0, 30);
+    if (fileList.length === 0) return;
+    setError(null);
+    try {
+      const MAX_TOTAL_RAW_BYTES = 3_200_000; // Stays safely under Vercel 4.5 MB JSON body limit after base64 overhead
+      const existingBytes = stagedFiles.reduce((sum, item) => sum + item.size, 0);
+      const incomingBytes = fileList.reduce((sum, f) => sum + f.size, 0);
+      if (existingBytes + incomingBytes > MAX_TOTAL_RAW_BYTES) {
+        setError('Total staged files exceed 3.2 MB (Vercel serverless upload limit). Push in smaller batches.');
+        return;
+      }
+      const prefix = pushFolder.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+      const readList = await Promise.all(
+        fileList.map(async (f) => ({
+          path: prefix ? `${prefix}/${f.name}` : f.name,
+          content: await readFileAsBase64(f),
+          encoding: 'base64' as const,
+          size: f.size,
+        })),
+      );
+      setStagedFiles((prev) => {
+        const map = new Map(prev.map((item) => [item.path, item]));
+        for (const item of readList) map.set(item.path, item);
+        return Array.from(map.values());
+      });
+      if (!pushMessage.trim()) {
+        setPushMessage(
+          fileList.length === 1 ? `Push ${fileList[0].name}` : `Push ${fileList.length} files`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to read files');
+    } finally {
+      e.target.value = '';
+    }
+  }
+
+  async function handlePushFiles(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedRepo || stagedFiles.length === 0 || !pushMessage.trim() || pushingFiles) return;
+    setPushingFiles(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        push: { commitSha: string; filesCount: number; branch: string; message: string };
+      }>(
+        `/api/github/repo/${encodeURIComponent(selectedRepo.owner)}/${encodeURIComponent(selectedRepo.name)}/push`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            branch,
+            message: pushMessage.trim(),
+            files: stagedFiles.map((f) => ({
+              path: f.path,
+              content: f.content,
+              encoding: f.encoding,
+            })),
+          }),
+        },
+      );
+      setNotice(
+        `Pushed ${res.push.filesCount} file(s) to ${res.push.branch} (${res.push.commitSha})`,
+      );
+      setStagedFiles([]);
+      setPushMessage('');
+      setShowPushPanel(false);
+      void loadOverview(selectedRepo, branch, { preserveEditor: Boolean(openFile) });
+      if (!openFile) {
+        void openPath(currentPath, { keepOpenFile: false });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Push failed');
+    } finally {
+      setPushingFiles(false);
     }
   }
 
   async function handleCommitFile(e: FormEvent) {
     e.preventDefault();
-    if (!selectedRepo || !openFile || !openFile.path.trim() || !commitMsg.trim()) return;
+    if (!selectedRepo || !openFile || openFile.readOnly || !openFile.path.trim() || !commitMsg.trim() || committing) {
+      return;
+    }
     setCommitting(true);
     setError(null);
     setNotice(null);
@@ -284,9 +538,21 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
           }),
         },
       );
-      setOpenFile((prev) => (prev ? { ...prev, sha: res.commit.sha, isNew: false } : null));
-      setNotice(`Committed ${res.commit.path} (${res.commit.commitSha}) to ${branch}`);
-      void loadOverview(selectedRepo, branch);
+      setOpenFile((prev) =>
+        prev
+          ? {
+              ...prev,
+              path: res.commit.path,
+              name: res.commit.path.split('/').pop() || prev.name,
+              sha: res.commit.sha,
+              isNew: false,
+            }
+          : null,
+      );
+      setNotice(`Pushed ${res.commit.path} (${res.commit.commitSha}) to ${branch}`);
+      // Refresh commits & current directory in the background without closing the editor or resetting currentPath
+      void loadOverview(selectedRepo, branch, { preserveEditor: true });
+      void openPath(currentPath, { keepOpenFile: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Commit failed');
     } finally {
@@ -295,7 +561,7 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
   }
 
   async function handleAiAnalyze(mode: 'review' | 'explain') {
-    if (!selectedRepo || !openFile) return;
+    if (!selectedRepo || !openFile || openFile.readOnly || aiLoading) return;
     setAiLoading(true);
     setAiOutput(null);
     setError(null);
@@ -320,7 +586,7 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
   }
 
   async function handleIndexRag() {
-    if (!selectedRepo || !openFile) return;
+    if (!selectedRepo || !openFile || openFile.readOnly || indexingRag) return;
     setIndexingRag(true);
     setError(null);
     try {
@@ -342,9 +608,10 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
 
   async function handleCreateBranch(e: FormEvent) {
     e.preventDefault();
-    if (!selectedRepo || !newBranchName.trim()) return;
+    if (!selectedRepo || !newBranchName.trim() || creatingBranch) return;
     const baseBranchObj = branches.find((b) => b.name === branch) ?? branches[0];
     if (!baseBranchObj) return;
+    setCreatingBranch(true);
     setError(null);
     try {
       const res = await apiRequest<{ branch: RepoBranch }>(
@@ -361,12 +628,15 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       void loadOverview(selectedRepo, res.branch.name);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Branch creation failed');
+    } finally {
+      setCreatingBranch(false);
     }
   }
 
   async function handleCreateIssue(e: FormEvent) {
     e.preventDefault();
-    if (!selectedRepo || !issueTitle.trim()) return;
+    if (!selectedRepo || !issueTitle.trim() || creatingIssue) return;
+    setCreatingIssue(true);
     setError(null);
     try {
       const res = await apiRequest<{ issue: { number: number; title: string; htmlUrl: string } }>(
@@ -379,15 +649,18 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       setIssueTitle('');
       setIssueBody('');
       setNotice(`Opened Issue #${res.issue.number}`);
-      void loadOverview(selectedRepo, branch);
+      void loadOverview(selectedRepo, branch, { preserveEditor: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to open issue');
+    } finally {
+      setCreatingIssue(false);
     }
   }
 
   async function handleCreatePr(e: FormEvent) {
     e.preventDefault();
-    if (!selectedRepo || !prTitle.trim() || !prHead.trim() || !prBase.trim()) return;
+    if (!selectedRepo || !prTitle.trim() || !prHead.trim() || !prBase.trim() || creatingPr) return;
+    setCreatingPr(true);
     setError(null);
     try {
       const res = await apiRequest<{ pr: { number: number; title: string; htmlUrl: string } }>(
@@ -405,9 +678,11 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       setPrTitle('');
       setPrBody('');
       setNotice(`Opened Pull Request #${res.pr.number}`);
-      void loadOverview(selectedRepo, branch);
+      void loadOverview(selectedRepo, branch, { preserveEditor: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Pull request failed');
+    } finally {
+      setCreatingPr(false);
     }
   }
 
@@ -461,7 +736,7 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
           </div>
 
           <p className="text-[14px] text-[var(--muted)] leading-relaxed">
-            Your token is stored privately for your account only — other users cannot see your token or your private repositories.
+            Tokens are encrypted at rest (AES-256-GCM) and never exposed to the browser. When the workspace owner connects GitHub, all joined members automatically get access to browse, download, and push to the shared repositories.
           </p>
 
           <input
@@ -499,11 +774,19 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
             />
           ) : null}
           <div>
-            <h1 className="text-[22px] font-semibold text-[var(--text)] tracking-[-0.02em]">
-              GitHub · @{account.login}
-            </h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-[22px] font-semibold text-[var(--text)] tracking-[-0.02em]">
+                GitHub · @{account.login}
+              </h1>
+              {account.shared ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[var(--accent-soft)] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text)]">
+                  <Users className="w-3 h-3" />
+                  <span>Shared workspace{account.connectedBy ? ` · ${account.connectedBy}` : ''}</span>
+                </span>
+              ) : null}
+            </div>
             <p className="text-[13.5px] text-[var(--muted)]">
-              Browse repos, commit changes, open issues & PRs, or run AI code reviews
+              Browse repos, download ZIP archives, push latest changes, open issues & PRs, or run AI code reviews
             </p>
           </div>
         </div>
@@ -519,20 +802,24 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
           </button>
           <button
             type="button"
+            disabled={loadingRepos}
             onClick={() => void loadRepos()}
-            className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+            className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingRepos ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
           </button>
-          <button
-            type="button"
-            onClick={() => void handleDisconnect()}
-            className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-red-400 flex items-center gap-1.5 cursor-pointer"
-          >
-            <Unplug className="w-3.5 h-3.5" />
-            <span>Disconnect</span>
-          </button>
+          {!account.shared ? (
+            <button
+              type="button"
+              disabled={disconnecting}
+              onClick={() => void handleDisconnect()}
+              className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-red-400 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+            >
+              <Unplug className="w-3.5 h-3.5" />
+              <span>{disconnecting ? 'Disconnecting...' : 'Disconnect'}</span>
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -579,9 +866,10 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
           </label>
           <button
             type="submit"
-            className="md:col-span-2 h-10 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium cursor-pointer"
+            disabled={creatingRepo || !newRepoName.trim()}
+            className="md:col-span-2 h-10 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium disabled:opacity-40 cursor-pointer"
           >
-            Create
+            {creatingRepo ? 'Creating...' : 'Create'}
           </button>
         </form>
       ) : null}
@@ -630,9 +918,12 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                         {repo.description}
                       </p>
                     ) : null}
-                    <div className="flex items-center gap-2 mt-1.5 text-[11.5px] font-mono text-[var(--muted)]">
+                    <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11.5px] font-mono text-[var(--muted)]">
                       {repo.language ? <span>{repo.language}</span> : null}
                       <span>· {repo.defaultBranch}</span>
+                      {repo.pushedAt ? (
+                        <span className="opacity-80">· pushed {formatShortDateTime(repo.pushedAt)}</span>
+                      ) : null}
                     </div>
                   </button>
                 );
@@ -670,7 +961,35 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                   </a>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={downloadingRepo}
+                    onClick={() => void handleDownloadRepo()}
+                    className="h-9 px-3 rounded-xl bg-[var(--surface-2)] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text)] hover:opacity-85 disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
+                    title={`Download ${selectedRepo.name} (${branch}) as ZIP`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{downloadingRepo ? 'Downloading...' : 'Download ZIP'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPushPanel((v) => !v)}
+                    className="h-9 px-3 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium hover:opacity-90 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Push Files</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingOverview}
+                    onClick={() => void loadOverview(selectedRepo, branch, { preserveEditor: Boolean(openFile) })}
+                    className="h-9 px-2.5 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] text-[13px] text-[var(--muted)] hover:text-[var(--text)] disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
+                    title="Sync latest push"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />
+                    <span>Sync</span>
+                  </button>
                   <select
                     aria-label="Branch"
                     value={branch}
@@ -693,6 +1012,104 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                   </select>
                 </div>
               </div>
+
+              {/* Latest Push Summary Bar */}
+              {latestPush ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-[13px]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <GitCommitHorizontal className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                    <span className="font-semibold text-[var(--text)] shrink-0">Latest push:</span>
+                    <span className="text-[var(--text)] truncate">{latestPush.message}</span>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-[12px] text-[var(--muted)] shrink-0">
+                    <span>{latestPush.author}</span>
+                    {latestPush.date ? <span>· {formatShortDateTime(latestPush.date)}</span> : null}
+                    <a
+                      href={latestPush.htmlUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2 py-0.5 rounded bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text)] hover:opacity-80"
+                    >
+                      {latestPush.sha}
+                    </a>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Inline Push Files Panel */}
+              {showPushPanel ? (
+                <form
+                  onSubmit={handlePushFiles}
+                  className="p-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-[14px] font-semibold text-[var(--text)]">
+                      Push files to <span className="font-mono">{branch}</span>
+                    </div>
+                    <label className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border-strong)] text-[12.5px] font-medium text-[var(--text)] flex items-center gap-1.5 cursor-pointer hover:opacity-85">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Select files</span>
+                      <input
+                        type="file"
+                        multiple
+                        onChange={(e) => void handleStagePushFiles(e)}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+                    <input
+                      type="text"
+                      value={pushFolder}
+                      onChange={(e) => setPushFolder(e.target.value)}
+                      placeholder="Target folder (optional, e.g. src/components)"
+                      className="md:col-span-5 h-9 px-3 rounded-lg bg-[var(--surface)] border border-[var(--border-strong)] text-[13px] font-mono text-[var(--text)]"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={pushMessage}
+                      onChange={(e) => setPushMessage(e.target.value)}
+                      placeholder="Commit / push message..."
+                      className="md:col-span-5 h-9 px-3 rounded-lg bg-[var(--surface)] border border-[var(--border-strong)] text-[13px] text-[var(--text)]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={pushingFiles || stagedFiles.length === 0 || !pushMessage.trim()}
+                      className="md:col-span-2 h-9 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium disabled:opacity-40 cursor-pointer"
+                    >
+                      {pushingFiles ? 'Pushing...' : 'Push now'}
+                    </button>
+                  </div>
+
+                  {stagedFiles.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {stagedFiles.map((f) => (
+                        <span
+                          key={f.path}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[12px] font-mono text-[var(--text)]"
+                        >
+                          <span>{f.path}</span>
+                          <span className="text-[var(--muted)]">({(f.size / 1024).toFixed(1)} KB)</span>
+                          <button
+                            type="button"
+                            onClick={() => setStagedFiles((prev) => prev.filter((x) => x.path !== f.path))}
+                            className="text-[var(--muted)] hover:text-red-400 cursor-pointer ml-0.5"
+                            aria-label={`Remove ${f.path}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-[12.5px] text-[var(--muted)]">
+                      Choose one or more local files to push as a single commit to GitHub.
+                    </div>
+                  )}
+                </form>
+              ) : null}
 
               {/* Repo Sub-Tabs */}
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -806,26 +1223,26 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={aiLoading}
+                            disabled={aiLoading || openFile.readOnly}
                             onClick={() => void handleAiAnalyze('review')}
-                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
                             <span>{aiLoading ? 'Analyzing...' : 'AI Review'}</span>
                           </button>
                           <button
                             type="button"
-                            disabled={aiLoading}
+                            disabled={aiLoading || openFile.readOnly}
                             onClick={() => void handleAiAnalyze('explain')}
-                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] cursor-pointer"
+                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] disabled:opacity-40 cursor-pointer"
                           >
                             AI Explain
                           </button>
                           <button
                             type="button"
-                            disabled={indexingRag}
+                            disabled={indexingRag || openFile.readOnly}
                             onClick={() => void handleIndexRag()}
-                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+                            className="h-8 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[12.5px] font-medium text-[var(--text)] disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
                           >
                             <BookOpen className="w-3.5 h-3.5" />
                             <span>{indexingRag ? 'Indexing...' : 'Add to RAG'}</span>
@@ -843,33 +1260,43 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                         </div>
                       </div>
 
-                      <textarea
-                        rows={14}
-                        value={openFile.content}
-                        onChange={(e) =>
-                          setOpenFile((prev) => (prev ? { ...prev, content: e.target.value } : null))
-                        }
-                        className="w-full p-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] font-mono text-[13.5px] leading-relaxed text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-                      />
+                      {openFile.readOnly ? (
+                        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[13.5px] text-amber-300">
+                          {openFile.tooLarge
+                            ? 'This file is larger than 1 MB and is read-only here to prevent truncation or corruption. Use Download ZIP to inspect it locally.'
+                            : 'This appears to be a binary file and is read-only here to prevent corruption. Use Download ZIP to inspect it locally.'}
+                        </div>
+                      ) : (
+                        <>
+                          <textarea
+                            rows={14}
+                            value={openFile.content}
+                            onChange={(e) =>
+                              setOpenFile((prev) => (prev ? { ...prev, content: e.target.value } : null))
+                            }
+                            className="w-full p-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] font-mono text-[13.5px] leading-relaxed text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                          />
 
-                      <form onSubmit={handleCommitFile} className="flex flex-wrap items-center gap-2">
-                        <input
-                          type="text"
-                          required
-                          value={commitMsg}
-                          onChange={(e) => setCommitMsg(e.target.value)}
-                          placeholder="Commit message..."
-                          className="flex-1 min-w-[220px] h-10 px-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-                        />
-                        <button
-                          type="submit"
-                          disabled={committing || !commitMsg.trim()}
-                          className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-                        >
-                          <Save className="w-4 h-4" />
-                          <span>{committing ? 'Committing...' : `Commit to ${branch}`}</span>
-                        </button>
-                      </form>
+                          <form onSubmit={handleCommitFile} className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              required
+                              value={commitMsg}
+                              onChange={(e) => setCommitMsg(e.target.value)}
+                              placeholder="Commit message..."
+                              className="flex-1 min-w-[220px] h-10 px-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                            />
+                            <button
+                              type="submit"
+                              disabled={committing || !commitMsg.trim() || !openFile.path.trim()}
+                              className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                            >
+                              <Save className="w-4 h-4" />
+                              <span>{committing ? 'Pushing...' : `Commit & Push to ${branch}`}</span>
+                            </button>
+                          </form>
+                        </>
+                      )}
 
                       {aiOutput ? (
                         <div className="p-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)]">
@@ -946,9 +1373,10 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                     />
                     <button
                       type="submit"
-                      className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium cursor-pointer"
+                      disabled={creatingBranch || !newBranchName.trim()}
+                      className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium disabled:opacity-40 cursor-pointer"
                     >
-                      Create branch
+                      {creatingBranch ? 'Creating...' : 'Create branch'}
                     </button>
                   </form>
                   <div className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] overflow-hidden">
@@ -990,9 +1418,10 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                       />
                       <button
                         type="submit"
-                        className="h-9 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium cursor-pointer"
+                        disabled={creatingIssue || !issueTitle.trim()}
+                        className="h-9 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium disabled:opacity-40 cursor-pointer"
                       >
-                        Open issue
+                        {creatingIssue ? 'Opening...' : 'Open issue'}
                       </button>
                     </form>
 
@@ -1027,11 +1456,19 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
                           className="h-9 px-3 rounded-lg bg-[var(--surface)] border border-[var(--border-strong)] text-[13px] font-mono text-[var(--text)]"
                         />
                       </div>
+                      <textarea
+                        rows={2}
+                        value={prBody}
+                        onChange={(e) => setPrBody(e.target.value)}
+                        placeholder="PR description (optional)"
+                        className="w-full p-2.5 rounded-lg bg-[var(--surface)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)]"
+                      />
                       <button
                         type="submit"
-                        className="h-9 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium cursor-pointer"
+                        disabled={creatingPr || !prTitle.trim() || !prHead.trim() || !prBase.trim()}
+                        className="h-9 px-3.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium disabled:opacity-40 cursor-pointer"
                       >
-                        Create PR
+                        {creatingPr ? 'Creating...' : 'Create PR'}
                       </button>
                     </form>
                   </div>

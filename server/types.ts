@@ -182,6 +182,7 @@ export interface GithubAccount {
   name: string;
   avatarUrl: string;
   connectedAt: string;
+  connectedBy?: string;
 }
 
 export interface AppState {
