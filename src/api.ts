@@ -9,14 +9,18 @@ export function setOwnerToken(token: string | null): void {
   else localStorage.removeItem(TOKEN_KEY);
 }
 
-export async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = getOwnerToken();
+export async function apiRequest<T>(
+  url: string,
+  init?: RequestInit & { skipAuth?: boolean },
+): Promise<T> {
+  const { skipAuth, ...fetchInit } = init ?? {};
+  const token = skipAuth ? null : getOwnerToken();
   const res = await fetch(url, {
-    ...init,
+    ...fetchInit,
     headers: {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
+      ...(fetchInit.headers ?? {}),
     },
   });
   const data = await res.json().catch(() => ({}));

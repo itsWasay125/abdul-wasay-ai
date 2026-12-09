@@ -18,8 +18,8 @@ import {
 import { isValidEmail, sendEmailMessage, toPublicEmailConfig } from './email.js';
 import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
 import { buildDocumentChunks, retrieveChunks } from './rag.js';
-import { Store } from './store.js';
-import type { AgentRoomMessage, ChatImage, ChatMessage, ChatSession, EmailLog, KnowledgeDocument, LlmProvider, Persona, PersonalWorkflow, RoomInvite } from './types.js';
+import { DEFAULT_ROOM_ID, Store } from './store.js';
+import type { AgentRoom, AgentRoomMessage, ChatImage, ChatMessage, ChatSession, EmailLog, KnowledgeDocument, LlmProvider, Persona, PersonalWorkflow, RoomInvite, RoomParticipant } from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -142,7 +142,10 @@ app.use('/api', (req, res, next) => {
     p === '/auth/status' ||
     p.startsWith('/invites/verify/') ||
     (p === '/agent-room' && req.method === 'GET') ||
-    p === '/agent-room/message'
+    p === '/agent-room/message' ||
+    p === '/agent-room/join' ||
+    p === '/agent-room/rooms' ||
+    p.startsWith('/agent-room/rooms/')
   ) {
     next();
     return;
@@ -169,6 +172,8 @@ app.get('/api/bootstrap', (_req, res) => {
   const role = (res.locals.role as AuthRole) || 'member';
   const userName = (res.locals.userName as string) || (role === 'owner' ? 'Abdul Wasay' : 'Member');
   const isOwner = role === 'owner';
+  const generalRoom = getOrEnsureRoom(DEFAULT_ROOM_ID);
+  const actor: RoomActor = { name: userName, role, isOwner };
   res.json({
     role,
     userName,
@@ -187,7 +192,9 @@ app.get('/api/bootstrap', (_req, res) => {
     providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
     emailConfig: isOwner ? toPublicEmailConfig(store.state.emailConfig) : null,
     emailLogs: isOwner ? store.state.emailLogs : [],
-    agentRoom: store.state.agentRoom,
+    agentRoom: sanitizeMessagesForActor(generalRoom.messages, userName, isOwner),
+    agentRooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+    roomMembers: store.state.roomMembers,
     invites: isOwner ? store.state.invites.filter((i) => !i.revoked) : [],
   });
 });
@@ -286,8 +293,8 @@ app.post('/api/chat', async (req, res) => {
   };
 
   const priorHistory = [...session.messages];
-  session.messages.push(userMsg);
-
+  const targetSessionId = session.id;
+  const sessionTitle = session.title;
   const hits = useRag ? retrieveChunks(message, store.state.chunks, 4) : [];
 
   const result = await generateWithFailover(
@@ -313,19 +320,44 @@ app.post('/api/chat', async (req, res) => {
     citations: hits,
   };
 
-  session.messages.push(assistantMsg);
-  session.updatedAt = new Date().toISOString();
-  store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  await store.saveAsync();
+  const savedSession = await store.mutateAndSave(() => {
+    let latest = store.state.sessions.find(
+      (s) =>
+        s.id === targetSessionId &&
+        (isOwner
+          ? s.ownerRole !== 'member'
+          : s.ownerRole === 'member' && (s.memberName || 'Member') === userName),
+    );
+    if (!latest) {
+      latest = {
+        id: targetSessionId,
+        title: sessionTitle,
+        personaId,
+        useRag,
+        messages: [...priorHistory],
+        updatedAt: new Date().toISOString(),
+        ownerRole: role,
+        memberName: isOwner ? undefined : userName,
+      };
+      store.state.sessions.unshift(latest);
+    } else {
+      latest.personaId = personaId;
+      latest.useRag = useRag;
+    }
+    latest.messages.push(userMsg, assistantMsg);
+    latest.updatedAt = new Date().toISOString();
+    store.state.sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return latest;
+  });
 
   const clientReply = isOwner
     ? assistantMsg
     : { ...assistantMsg, providerUsed: undefined, modelUsed: undefined };
   const clientSession = isOwner
-    ? session
+    ? savedSession
     : {
-        ...session,
-        messages: session.messages.map((m) =>
+        ...savedSession,
+        messages: savedSession.messages.map((m) =>
           m.role === 'assistant' ? { ...m, providerUsed: undefined, modelUsed: undefined } : m,
         ),
       };
@@ -577,12 +609,19 @@ app.post('/api/workflows/:id/run', async (req, res) => {
     }
   }
 
-  wf.runCount += 1;
-  await store.saveAsync();
+  const updatedWf = await store.mutateAndSave(() => {
+    const latestWf = store.state.workflows.find((w) => w.id === wf.id);
+    if (latestWf) {
+      latestWf.runCount += 1;
+      return latestWf;
+    }
+    wf.runCount += 1;
+    return wf;
+  });
 
   const isOwner = (res.locals.role as AuthRole) === 'owner';
   res.json({
-    workflow: wf,
+    workflow: updatedWf,
     output: result.answer,
     providerUsed: isOwner ? result.providerUsed : 'Abdul Wasay AI',
     modelUsed: isOwner ? result.modelUsed : undefined,
@@ -781,27 +820,182 @@ app.post('/api/email/send', async (req, res) => {
   res.json({ ok: true, id: sent.id, log });
 });
 
-// --- Multi-Agent Group Chat (Agent Room — CircleChat-style, Vercel-compatible) ---
+// --- Multi-Agent Group Chat (Agent Room — Rooms, DMs, Presence, Visibility) ---
 const ROOM_AGENTS = [
   {
     id: 'planner',
     name: 'Planner',
     prompt:
-      'You are @Planner in Abdul Wasay’s AI Agent Room. Break the user’s goal into crisp, practical steps and architecture decisions in 4-6 short bullets.',
+      'You are @Planner in Abdul Wasay’s AI Agent Room. Break the user’s goal into crisp, practical steps and architecture decisions in 4-6 short bullets. Reply directly without prefixing your message with [Planner]: or any agent label.',
   },
   {
     id: 'coder',
     name: 'Coder',
     prompt:
-      'You are @Coder in Abdul Wasay’s AI Agent Room. Build directly on @Planner’s plan and write clean, minimal, copy-paste-ready code.',
+      'You are @Coder in Abdul Wasay’s AI Agent Room. Build directly on the discussion and write clean, minimal, copy-paste-ready code. Reply directly without prefixing your message with [Coder]: or any agent label.',
   },
   {
     id: 'reviewer',
     name: 'Reviewer',
     prompt:
-      'You are @Reviewer in Abdul Wasay’s AI Agent Room. Check the plan and code above for bugs, edge cases, or security risks and give 2-4 crisp fixes.',
+      'You are @Reviewer in Abdul Wasay’s AI Agent Room. Check the plan and code for bugs, edge cases, or security risks and give 2-4 crisp fixes. Reply directly without prefixing your message with [Reviewer]: or any agent label.',
   },
 ] as const;
+
+type RoomActor = { name: string; role: 'owner' | 'member' | 'guest'; isOwner: boolean };
+
+const AGENT_PREFIX_RE = /^\[(?:Planner|Coder|Reviewer)\]:\s*/i;
+const JOIN_COOLDOWN_MS = 60 * 1000;
+const MAX_ROOM_MESSAGES = 300;
+const MAX_ROOMS = 60;
+
+function trimRoomsPreservingDefault(rooms: AgentRoom[]): AgentRoom[] {
+  if (rooms.length <= MAX_ROOMS) return rooms;
+  const def = rooms.find((r) => r.id === DEFAULT_ROOM_ID);
+  const others = rooms
+    .filter((r) => r.id !== DEFAULT_ROOM_ID)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, def ? MAX_ROOMS - 1 : MAX_ROOMS);
+  return def ? [def, ...others] : others;
+}
+
+function normName(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+function stripAgentPrefix(text: string): string {
+  return text.replace(AGENT_PREFIX_RE, '').trim();
+}
+
+function getOrEnsureRoom(roomId?: string | null): AgentRoom {
+  const id = (roomId || DEFAULT_ROOM_ID).trim() || DEFAULT_ROOM_ID;
+  const found = store.state.agentRooms.find((r) => r.id === id);
+  if (found) return found;
+  const fallback = store.state.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
+  if (fallback) return fallback;
+  const now = new Date().toISOString();
+  const created: AgentRoom = {
+    id: DEFAULT_ROOM_ID,
+    name: 'General',
+    type: 'group',
+    createdBy: 'Abdul Wasay',
+    createdAt: now,
+    updatedAt: now,
+    participants: [],
+    messages: [],
+  };
+  store.state.agentRooms.unshift(created);
+  return created;
+}
+
+function resolveRoomActor(req: Request): RoomActor | null {
+  const info = getTokenInfo(extractBearerToken(req));
+  if (info) {
+    return { name: info.name, role: info.role, isOwner: info.role === 'owner' };
+  }
+  const guestToken =
+    (typeof req.query.invite === 'string' ? req.query.invite : '') ||
+    (typeof req.body?.inviteToken === 'string' ? req.body.inviteToken : '');
+  if (!guestToken) return null;
+  const matchedInv = store.state.invites.find((i) => i.token === guestToken);
+  const validGuest = !matchedInv?.revoked && Boolean(matchedInv || isValidLifetimeInviteToken(guestToken));
+  if (!validGuest) return null;
+
+  const rawGuestName =
+    (typeof req.body?.senderName === 'string' ? req.body.senderName : '') ||
+    (typeof req.query.userName === 'string' ? req.query.userName : '') ||
+    matchedInv?.acceptedBy ||
+    'Guest';
+  const cleanGuestName = rawGuestName.trim().slice(0, 40) || 'Guest';
+  if (matchedInv && !matchedInv.acceptedBy && cleanGuestName !== 'Guest') {
+    matchedInv.acceptedBy = cleanGuestName;
+    matchedInv.acceptedAt = new Date().toISOString();
+  }
+  return { name: cleanGuestName, role: 'guest', isOwner: false };
+}
+
+function canAccessRoom(room: AgentRoom, actor: RoomActor): boolean {
+  const me = normName(actor.name);
+  if (room.type === 'dm') {
+    return Boolean(room.dmParticipants?.some((p) => normName(p) === me));
+  }
+  if (!room.allowedUsers || room.allowedUsers.length === 0) return true;
+  if (actor.isOwner || normName(room.createdBy) === me) return true;
+  return room.allowedUsers.some((u) => normName(u) === me);
+}
+
+function canSeeMessage(msg: AgentRoomMessage, viewerName: string): boolean {
+  const viewer = normName(viewerName);
+  if (msg.senderType === 'user' && normName(msg.senderName) === viewer) return true;
+  if (msg.visibleTo && msg.visibleTo.length > 0) {
+    return msg.visibleTo.some((u) => normName(u) === viewer);
+  }
+  if (msg.hiddenFrom && msg.hiddenFrom.length > 0) {
+    return !msg.hiddenFrom.some((u) => normName(u) === viewer);
+  }
+  return true;
+}
+
+function sanitizeMessagesForActor(
+  messages: AgentRoomMessage[],
+  actorName: string,
+  isOwner: boolean,
+): AgentRoomMessage[] {
+  return messages
+    .filter((m) => canSeeMessage(m, actorName))
+    .map((m) => (isOwner ? m : { ...m, providerUsed: undefined }));
+}
+
+function summarizeRoomsForActor(rooms: AgentRoom[], actor: RoomActor) {
+  return rooms
+    .filter((r) => canAccessRoom(r, actor))
+    .sort((a, b) => {
+      if (a.id === DEFAULT_ROOM_ID) return -1;
+      if (b.id === DEFAULT_ROOM_ID) return 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    })
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      type: r.type,
+      createdBy: r.createdBy,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      allowedUsers: r.allowedUsers,
+      dmParticipants: r.dmParticipants,
+      participantCount: r.participants.length,
+      messageCount: r.messages.filter((m) => canSeeMessage(m, actor.name)).length,
+    }));
+}
+
+function upsertParticipant(
+  list: RoomParticipant[],
+  name: string,
+  role: 'owner' | 'member' | 'guest',
+): { existedRecently: boolean } {
+  const clean = name.trim().slice(0, 40);
+  if (!clean || normName(clean) === 'guest') return { existedRecently: true };
+  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const idx = list.findIndex((p) => normName(p.name) === normName(clean));
+  if (idx >= 0) {
+    const prevMs = Date.parse(list[idx].lastSeenAt || '') || 0;
+    const existedRecently = nowMs - prevMs < JOIN_COOLDOWN_MS;
+    list[idx] = { name: clean, role, lastSeenAt: now };
+    return { existedRecently };
+  }
+  list.push({ name: clean, role, lastSeenAt: now });
+  return { existedRecently: false };
+}
+
+function mergeMessagesById(base: AgentRoomMessage[], incoming: AgentRoomMessage[]): AgentRoomMessage[] {
+  const byId = new Map<string, AgentRoomMessage>();
+  for (const m of base) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, m);
+  return Array.from(byId.values())
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .slice(-MAX_ROOM_MESSAGES);
+}
 
 // --- Team Invites for Shared Agent Room ---
 app.get('/api/invites', (_req, res) => {
@@ -873,117 +1067,403 @@ app.get('/api/invites/verify/:token', (req, res) => {
     res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
     return;
   }
+  const general = getOrEnsureRoom(DEFAULT_ROOM_ID);
+  // Never impersonate a previous guest's acceptedBy on a shared link before the new guest enters their name
+  const guestActor: RoomActor = {
+    name: 'Guest',
+    role: 'guest',
+    isOwner: false,
+  };
   res.json({
     ok: true,
     invite: { id: invite?.id ?? token.split('.')[0], email: invite?.email ?? '' },
-    agentRoom: store.state.agentRoom,
+    agentRoom: sanitizeMessagesForActor(general.messages, guestActor.name, false),
+    agentRooms: summarizeRoomsForActor(store.state.agentRooms, guestActor),
+    roomMembers: store.state.roomMembers,
   });
 });
 
 app.get('/api/agent-room', (req, res) => {
-  const info = getTokenInfo(extractBearerToken(req));
-  const guestToken = typeof req.query.invite === 'string' ? req.query.invite : '';
-  const matchedInv = guestToken ? store.state.invites.find((i) => i.token === guestToken) : undefined;
-  const validGuest = Boolean(
-    guestToken && !matchedInv?.revoked && (matchedInv || isValidLifetimeInviteToken(guestToken)),
-  );
-  if (!info && !validGuest) {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
     res.status(401).json({ error: 'Sign-in or valid invite required' });
     return;
   }
-  res.json({ agentRoom: store.state.agentRoom });
+  const requestedRoomId = typeof req.query.roomId === 'string' ? req.query.roomId : DEFAULT_ROOM_ID;
+  const target = store.state.agentRooms.find((r) => r.id === requestedRoomId);
+  const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
+
+  // Refresh presence timestamp only for already-joined participants so polling never suppresses join announcements
+  const meNorm = normName(actor.name);
+  const nowIso = new Date().toISOString();
+  const memberEntry = store.state.roomMembers.find((p) => normName(p.name) === meNorm);
+  if (memberEntry) memberEntry.lastSeenAt = nowIso;
+  const roomPart = room.participants.find((p) => normName(p.name) === meNorm);
+  if (roomPart) roomPart.lastSeenAt = nowIso;
+
+  const visibleMessages = sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner);
+  res.json({
+    roomId: room.id,
+    messages: visibleMessages,
+    agentRoom: visibleMessages,
+    rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+    participants: store.state.roomMembers,
+  });
+});
+
+app.post('/api/agent-room/join', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
+    return;
+  }
+  const requestedRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : DEFAULT_ROOM_ID;
+
+  const { roomId, announced, visibleMessages, rooms, participants } = await store.mutateAndSave(() => {
+    const target = store.state.agentRooms.find((r) => r.id === requestedRoomId);
+    const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
+
+    upsertParticipant(store.state.roomMembers, actor.name, actor.role);
+    const { existedRecently } = upsertParticipant(room.participants, actor.name, actor.role);
+
+    let joinEntry: AgentRoomMessage | null = null;
+    if (!existedRecently && normName(actor.name) !== 'guest') {
+      const now = new Date().toISOString();
+      joinEntry = {
+        id: `sys_${crypto.randomBytes(5).toString('hex')}`,
+        roomId: room.id,
+        senderType: 'system',
+        senderName: 'System',
+        content: `${actor.name} joined the room`,
+        createdAt: now,
+      };
+      room.messages = mergeMessagesById(room.messages, [joinEntry]);
+      room.updatedAt = now;
+    }
+
+    return {
+      roomId: room.id,
+      announced: Boolean(joinEntry),
+      visibleMessages: sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner),
+      rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+      participants: [...store.state.roomMembers],
+    };
+  });
+
+  res.json({
+    joined: true,
+    announced,
+    roomId,
+    messages: visibleMessages,
+    agentRoom: visibleMessages,
+    rooms,
+    participants,
+  });
+});
+
+app.post('/api/agent-room/rooms', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
+    return;
+  }
+  const type = req.body?.type === 'dm' ? 'dm' : 'group';
+  const now = new Date().toISOString();
+
+  upsertParticipant(store.state.roomMembers, actor.name, actor.role);
+
+  if (type === 'dm') {
+    const targetUser = String(req.body?.targetUser ?? '').trim().slice(0, 40);
+    if (!targetUser || normName(targetUser) === normName(actor.name)) {
+      res.status(400).json({ error: 'Choose another person to start a direct chat' });
+      return;
+    }
+
+    const outcome = await store.mutateAndSave(() => {
+      upsertParticipant(store.state.roomMembers, actor.name, actor.role);
+      const existing = store.state.agentRooms.find(
+        (r) =>
+          r.type === 'dm' &&
+          r.dmParticipants &&
+          r.dmParticipants.some((p) => normName(p) === normName(actor.name)) &&
+          r.dmParticipants.some((p) => normName(p) === normName(targetUser)),
+      );
+      if (existing) {
+        return {
+          status: 200,
+          roomId: existing.id,
+          messages: sanitizeMessagesForActor(existing.messages, actor.name, actor.isOwner),
+          rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+          participants: [...store.state.roomMembers],
+        };
+      }
+
+      const dmRoom: AgentRoom = {
+        id: `dm_${crypto.randomBytes(5).toString('hex')}`,
+        name: `${actor.name} & ${targetUser}`,
+        type: 'dm',
+        createdBy: actor.name,
+        createdAt: now,
+        updatedAt: now,
+        dmParticipants: [actor.name, targetUser],
+        participants: [{ name: actor.name, role: actor.role, lastSeenAt: now }],
+        messages: [],
+      };
+      store.state.agentRooms.push(dmRoom);
+      store.state.agentRooms = trimRoomsPreservingDefault(store.state.agentRooms);
+      return {
+        status: 201,
+        roomId: dmRoom.id,
+        messages: [] as AgentRoomMessage[],
+        rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+        participants: [...store.state.roomMembers],
+      };
+    });
+
+    res.status(outcome.status).json({
+      roomId: outcome.roomId,
+      messages: outcome.messages,
+      rooms: outcome.rooms,
+      participants: outcome.participants,
+    });
+    return;
+  }
+
+  const rawName = String(req.body?.name ?? '').trim().slice(0, 48);
+  if (!rawName) {
+    res.status(400).json({ error: 'Room name is required' });
+    return;
+  }
+
+  const rawAllowed = Array.isArray(req.body?.allowedUsers)
+    ? req.body.allowedUsers
+        .map((u: unknown) => String(u ?? '').trim().slice(0, 40))
+        .filter((u: string) => u.length > 0)
+    : [];
+  const allowedUsers =
+    rawAllowed.length > 0
+      ? Array.from(new Set([...rawAllowed, actor.name]))
+      : undefined;
+
+  const newRoom: AgentRoom = {
+    id: `room_${crypto.randomBytes(5).toString('hex')}`,
+    name: rawName,
+    type: 'group',
+    createdBy: actor.name,
+    createdAt: now,
+    updatedAt: now,
+    allowedUsers,
+    participants: [{ name: actor.name, role: actor.role, lastSeenAt: now }],
+    messages: [
+      {
+        id: `sys_${crypto.randomBytes(5).toString('hex')}`,
+        senderType: 'system',
+        senderName: 'System',
+        content: `${actor.name} created #${rawName}`,
+        createdAt: now,
+      },
+    ],
+  };
+
+  const created = await store.mutateAndSave(() => {
+    upsertParticipant(store.state.roomMembers, actor.name, actor.role);
+    store.state.agentRooms.push(newRoom);
+    store.state.agentRooms = trimRoomsPreservingDefault(store.state.agentRooms);
+    return {
+      roomId: newRoom.id,
+      messages: sanitizeMessagesForActor(newRoom.messages, actor.name, actor.isOwner),
+      rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+      participants: [...store.state.roomMembers],
+    };
+  });
+
+  res.status(201).json(created);
+});
+
+app.delete('/api/agent-room/rooms/:id', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
+    return;
+  }
+  const roomId = req.params.id;
+  if (roomId === DEFAULT_ROOM_ID) {
+    res.status(400).json({ error: 'The General room cannot be deleted' });
+    return;
+  }
+  const target = store.state.agentRooms.find((r) => r.id === roomId);
+  if (!target) {
+    res.status(404).json({ error: 'Room not found' });
+    return;
+  }
+  const canDelete =
+    actor.isOwner ||
+    normName(target.createdBy) === normName(actor.name) ||
+    (target.type === 'dm' && Boolean(target.dmParticipants?.some((p) => normName(p) === normName(actor.name))));
+  if (!canDelete) {
+    res.status(403).json({ error: 'You cannot delete this room' });
+    return;
+  }
+  const remainingRooms = await store.mutateAndSave(() => {
+    store.state.agentRooms = store.state.agentRooms.filter((r) => r.id !== roomId);
+    return summarizeRoomsForActor(store.state.agentRooms, actor);
+  });
+  res.json({ ok: true, rooms: remainingRooms });
 });
 
 app.post('/api/agent-room/message', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
+    return;
+  }
+
   const message = String(req.body?.message ?? '').trim();
   const useRag = req.body?.useRag !== false;
-  const inviteToken = req.body?.inviteToken ? String(req.body.inviteToken) : null;
-  const info = getTokenInfo(extractBearerToken(req));
-  const senderName =
-    String(req.body?.senderName ?? info?.name ?? 'Member')
-      .trim()
-      .slice(0, 40) || 'Member';
-
-  if (!info) {
-    if (!inviteToken) {
-      res.status(401).json({ error: 'Sign-in or valid invite required' });
-      return;
-    }
-    const inv = store.state.invites.find((i) => i.token === inviteToken);
-    if (inv?.revoked || (!inv && !isValidLifetimeInviteToken(inviteToken))) {
-      res.status(403).json({ error: 'Invite link is no longer valid' });
-      return;
-    }
-    if (inv && !inv.acceptedBy) {
-      inv.acceptedBy = senderName;
-      inv.acceptedAt = new Date().toISOString();
-    }
-  }
+  const requestedRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : DEFAULT_ROOM_ID;
+  const targetRoom = store.state.agentRooms.find((r) => r.id === requestedRoomId);
+  const room = targetRoom && canAccessRoom(targetRoom, actor) ? targetRoom : getOrEnsureRoom(DEFAULT_ROOM_ID);
 
   if (!message) {
     res.status(400).json({ error: 'Message cannot be empty' });
     return;
   }
 
+  // Per-message visibility controls (for group rooms)
+  const rawVisibleTo = Array.isArray(req.body?.visibleTo)
+    ? req.body.visibleTo.map((u: unknown) => String(u ?? '').trim()).filter(Boolean)
+    : [];
+  const rawHiddenFrom = Array.isArray(req.body?.hiddenFrom)
+    ? req.body.hiddenFrom.map((u: unknown) => String(u ?? '').trim()).filter(Boolean)
+    : [];
+
+  const visibleTo =
+    room.type === 'group' && rawVisibleTo.length > 0
+      ? Array.from(new Set([...rawVisibleTo, actor.name]))
+      : undefined;
+  const hiddenFrom =
+    room.type === 'group' && !visibleTo && rawHiddenFrom.length > 0
+      ? rawHiddenFrom.filter((u: string) => normName(u) !== normName(actor.name))
+      : undefined;
+
+  // Enforce single-agent selection (never trigger 3 agents at once)
+  const rawTargetAgent = typeof req.body?.targetAgent === 'string' ? req.body.targetAgent.toLowerCase().trim() : '';
+  let selectedAgent: (typeof ROOM_AGENTS)[number] | null = null;
+  if (rawTargetAgent === 'none') {
+    selectedAgent = null;
+  } else if (rawTargetAgent) {
+    selectedAgent = ROOM_AGENTS.find((a) => a.id === rawTargetAgent) ?? null;
+  } else {
+    const lower = message.toLowerCase();
+    selectedAgent = ROOM_AGENTS.find((a) => lower.includes(`@${a.id}`)) ?? null;
+  }
+
+  const now = new Date().toISOString();
   const userEntry: AgentRoomMessage = {
     id: `arm_${crypto.randomBytes(5).toString('hex')}`,
+    roomId: room.id,
     senderType: 'user',
-    senderName,
+    senderName: actor.name,
     content: message,
-    createdAt: new Date().toISOString(),
+    visibleTo,
+    hiddenFrom: hiddenFrom && hiddenFrom.length > 0 ? hiddenFrom : undefined,
+    createdAt: now,
   };
-  store.state.agentRoom.push(userEntry);
 
-  const lower = message.toLowerCase();
-  const mentioned = ROOM_AGENTS.filter((a) => lower.includes(`@${a.id}`));
-  const activeAgents = mentioned.length > 0 ? mentioned : [...ROOM_AGENTS];
+  // Persist user message immediately via serialized read-modify-write so concurrent sends never overwrite each other
+  const isRestricted = Boolean(visibleTo || (hiddenFrom && hiddenFrom.length > 0));
+  const { savedRoomId, contextHistory } = await store.mutateAndSave(() => {
+    const t = store.state.agentRooms.find((r) => r.id === requestedRoomId);
+    const active = t && canAccessRoom(t, actor) ? t : getOrEnsureRoom(DEFAULT_ROOM_ID);
+    upsertParticipant(store.state.roomMembers, actor.name, actor.role);
+    upsertParticipant(active.participants, actor.name, actor.role);
+    userEntry.roomId = active.id;
 
-  const hits = useRag ? retrieveChunks(message, store.state.chunks, 3) : [];
+    // Build context from prior messages only (exclude current userEntry so it is never duplicated,
+    // and never leak private visibleTo/hiddenFrom messages into a public AI reply)
+    const history: ChatMessage[] = active.messages
+      .filter((m) => {
+        if (m.senderType === 'system' || m.id === userEntry.id) return false;
+        if (!canSeeMessage(m, actor.name)) return false;
+        if (!isRestricted && ((m.visibleTo && m.visibleTo.length > 0) || (m.hiddenFrom && m.hiddenFrom.length > 0))) {
+          return false;
+        }
+        return true;
+      })
+      .slice(-10)
+      .map((m) => ({
+        id: m.id,
+        role: m.senderType === 'user' ? 'user' : 'assistant',
+        content: m.senderType === 'user' ? `${m.senderName}: ${m.content}` : m.content,
+        createdAt: m.createdAt,
+      }));
+
+    active.messages = mergeMessagesById(active.messages, [userEntry]);
+    active.updatedAt = now;
+    return { savedRoomId: active.id, contextHistory: history };
+  });
+
   const newReplies: AgentRoomMessage[] = [];
 
-  for (const agent of activeAgents) {
-    const contextHistory: ChatMessage[] = store.state.agentRoom.slice(-8).map((m) => ({
-      id: m.id,
-      role: m.senderType === 'user' ? 'user' : 'assistant',
-      content: m.senderType === 'user' ? m.content : `[${m.senderName}]: ${m.content}`,
-      createdAt: m.createdAt,
-    }));
+  if (selectedAgent) {
+    const hits = useRag ? retrieveChunks(message, store.state.chunks, 3) : [];
 
     const result = await generateWithFailover(
       store.state.providers,
       null,
-      agent.prompt,
+      selectedAgent.prompt,
       message,
       hits,
       contextHistory,
       [],
-      (ev) => notifyOwnerOnKeyError(`Agent Room (@${agent.name})`, ev),
+      (ev) => notifyOwnerOnKeyError(`Agent Room (@${selectedAgent.name})`, ev),
     );
 
     const agentEntry: AgentRoomMessage = {
       id: `arm_${crypto.randomBytes(5).toString('hex')}`,
+      roomId: savedRoomId,
       senderType: 'agent',
-      senderName: agent.name,
-      agentId: agent.id,
-      content: result.answer,
+      senderName: selectedAgent.name,
+      agentId: selectedAgent.id,
+      content: stripAgentPrefix(result.answer) || result.answer,
       providerUsed: result.providerUsed,
       latencyMs: result.latencyMs,
+      visibleTo,
+      hiddenFrom: hiddenFrom && hiddenFrom.length > 0 ? hiddenFrom : undefined,
       createdAt: new Date().toISOString(),
     };
-    store.state.agentRoom.push(agentEntry);
     newReplies.push(agentEntry);
+
+    // Re-sync & merge inside serialized write queue so messages sent by others during AI generation are never lost
+    await store.mutateAndSave(() => {
+      const freshRoom = getOrEnsureRoom(savedRoomId);
+      freshRoom.messages = mergeMessagesById(freshRoom.messages, [userEntry, agentEntry]);
+      freshRoom.updatedAt = agentEntry.createdAt;
+    });
   }
 
-  store.state.agentRoom = store.state.agentRoom.slice(-60);
-  await store.saveAsync();
-
-  res.json({ userMessage: userEntry, replies: newReplies, agentRoom: store.state.agentRoom });
+  const latestRoom = getOrEnsureRoom(savedRoomId);
+  const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner);
+  res.json({
+    userMessage: userEntry,
+    replies: sanitizeMessagesForActor(newReplies, actor.name, actor.isOwner),
+    roomId: latestRoom.id,
+    messages: visibleMessages,
+    agentRoom: visibleMessages,
+    rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+    participants: store.state.roomMembers,
+  });
 });
 
-app.delete('/api/agent-room', async (_req, res) => {
-  store.state.agentRoom = [];
-  await store.saveAsync();
-  res.json({ ok: true });
+app.delete('/api/agent-room', async (req, res) => {
+  const roomId = typeof req.query.roomId === 'string' ? req.query.roomId : DEFAULT_ROOM_ID;
+  const clearedId = await store.mutateAndSave(() => {
+    const room = getOrEnsureRoom(roomId);
+    room.messages = [];
+    room.updatedAt = new Date().toISOString();
+    return room.id;
+  });
+  res.json({ ok: true, roomId: clearedId });
 });
 
 // JSON error middleware

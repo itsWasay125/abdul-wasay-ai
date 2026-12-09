@@ -109,13 +109,35 @@ export interface EmailLog {
 
 export interface AgentRoomMessage {
   id: string;
-  senderType: 'user' | 'agent';
+  roomId?: string;
+  senderType: 'user' | 'agent' | 'system';
   senderName: string;
   agentId?: string;
   content: string;
   providerUsed?: string;
   latencyMs?: number;
   createdAt: string;
+  visibleTo?: string[];
+  hiddenFrom?: string[];
+}
+
+export interface RoomParticipant {
+  name: string;
+  role: 'owner' | 'member' | 'guest';
+  lastSeenAt: string;
+}
+
+export interface AgentRoomSummary {
+  id: string;
+  name: string;
+  type: 'group' | 'dm';
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  allowedUsers?: string[];
+  dmParticipants?: [string, string];
+  participantCount: number;
+  messageCount: number;
 }
 
 export interface RoomInvite {
@@ -140,5 +162,7 @@ export interface BootstrapResponse {
   emailConfig: PublicEmailConfig | null;
   emailLogs: EmailLog[];
   agentRoom: AgentRoomMessage[];
+  agentRooms?: AgentRoomSummary[];
+  roomMembers?: RoomParticipant[];
   invites: RoomInvite[];
 }

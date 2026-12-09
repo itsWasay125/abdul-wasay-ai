@@ -1,7 +1,22 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { buildDocumentChunks } from './rag.js';
-import type { AppState, KnowledgeDocument } from './types.js';
+import type { AgentRoom, AppState, KnowledgeDocument, RoomParticipant } from './types.js';
+
+export const DEFAULT_ROOM_ID = 'room-general';
+
+function createDefaultGeneralRoom(now: string, seedMessages: AppState['agentRoom'] = []): AgentRoom {
+  return {
+    id: DEFAULT_ROOM_ID,
+    name: 'General',
+    type: 'group',
+    createdBy: 'Abdul Wasay',
+    createdAt: now,
+    updatedAt: seedMessages[seedMessages.length - 1]?.createdAt || now,
+    participants: [],
+    messages: seedMessages,
+  };
+}
 
 function createInitialState(): AppState {
   const now = new Date().toISOString();
@@ -189,6 +204,8 @@ function createInitialState(): AppState {
     },
     emailLogs: [],
     agentRoom: [],
+    agentRooms: [createDefaultGeneralRoom(now)],
+    roomMembers: [{ name: 'Abdul Wasay', role: 'owner', lastSeenAt: now }],
     invites: [],
   };
 }
@@ -199,6 +216,7 @@ export class Store {
   private kvUrl: string;
   private kvToken: string;
   private kvKey = 'aw_ai_state_v1';
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -235,12 +253,34 @@ export class Store {
 
   private applyParsedState(parsed: Partial<AppState>): void {
     const defaults = createInitialState();
+    const now = new Date().toISOString();
+    const legacyMessages = Array.isArray(parsed.agentRoom) ? parsed.agentRoom : [];
+    let rooms: AgentRoom[] =
+      Array.isArray(parsed.agentRooms) && parsed.agentRooms.length > 0
+        ? parsed.agentRooms.map((r) => ({
+            ...r,
+            participants: Array.isArray(r.participants) ? r.participants : [],
+            messages: Array.isArray(r.messages) ? r.messages : [],
+          }))
+        : [createDefaultGeneralRoom(now, legacyMessages)];
+
+    if (!rooms.some((r) => r.id === DEFAULT_ROOM_ID)) {
+      rooms = [createDefaultGeneralRoom(now, legacyMessages), ...rooms];
+    }
+
+    const members: RoomParticipant[] =
+      Array.isArray(parsed.roomMembers) && parsed.roomMembers.length > 0
+        ? parsed.roomMembers
+        : [{ name: 'Abdul Wasay', role: 'owner', lastSeenAt: now }];
+
     this.state = {
       ...defaults,
       ...parsed,
       emailConfig: { ...defaults.emailConfig, ...(parsed.emailConfig ?? {}) },
       emailLogs: Array.isArray(parsed.emailLogs) ? parsed.emailLogs : [],
-      agentRoom: Array.isArray(parsed.agentRoom) ? parsed.agentRoom : [],
+      agentRoom: rooms.find((r) => r.id === DEFAULT_ROOM_ID)?.messages ?? legacyMessages,
+      agentRooms: rooms,
+      roomMembers: members,
       invites: Array.isArray(parsed.invites) ? parsed.invites : [],
     };
   }
@@ -251,6 +291,12 @@ export class Store {
 
   // Pull latest shared state from Upstash Redis / Vercel KV so all serverless containers stay in sync
   async syncFromCloud(): Promise<void> {
+    // Wait for any in-flight write in this process so a concurrent poll never stomps local mutations
+    await this.writeQueue.catch(() => {});
+    await this.syncFromCloudRaw();
+  }
+
+  private async syncFromCloudRaw(): Promise<void> {
     if (!this.hasCloudDb) return;
     try {
       const controller = new AbortController();
@@ -269,6 +315,27 @@ export class Store {
     } catch {
       // Keep current local state if Redis is momentarily unreachable
     }
+  }
+
+  // Serialized read-modify-write so concurrent requests & slow LLM calls never overwrite each other
+  async mutateAndSave<T>(mutator: () => T | Promise<T>): Promise<T> {
+    let result!: T;
+    const run = this.writeQueue
+      .catch(() => {})
+      .then(async () => {
+        await this.syncFromCloudRaw();
+        result = await mutator();
+        this.saveLocal();
+        if (this.hasCloudDb) {
+          await this.saveCloud();
+        }
+      });
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    await run;
+    return result;
   }
 
   private hydrateFromEnv(): void {
@@ -316,15 +383,30 @@ export class Store {
   }
 
   private serializeForCloud(): string {
-    let serialized = JSON.stringify(this.state);
+    // Keep legacy agentRoom mirrored to default room without duplicating large payloads unnecessarily
+    const general = this.state.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
+    const stateToSave: AppState = {
+      ...this.state,
+      agentRoom: general ? general.messages.slice(-60) : [],
+    };
+    let serialized = JSON.stringify(stateToSave);
     // Stay safely under Upstash free-tier 1MB per-request limit by stripping base64 images if needed
     if (serialized.length > 750_000) {
       const compact: AppState = {
-        ...this.state,
-        sessions: this.state.sessions.slice(0, 60).map((s) => ({
+        ...stateToSave,
+        sessions: stateToSave.sessions.slice(0, 60).map((s) => ({
           ...s,
           messages: s.messages.map((m) => (m.images ? { ...m, images: undefined } : m)),
         })),
+        agentRooms: (() => {
+          const def = stateToSave.agentRooms.find((r) => r.id === DEFAULT_ROOM_ID);
+          const others = stateToSave.agentRooms
+            .filter((r) => r.id !== DEFAULT_ROOM_ID)
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+            .slice(0, 59);
+          const kept = def ? [def, ...others] : others.slice(0, 60);
+          return kept.map((r) => ({ ...r, messages: r.messages.slice(-200) }));
+        })(),
       };
       serialized = JSON.stringify(compact);
     }

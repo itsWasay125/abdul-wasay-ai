@@ -133,13 +133,35 @@ export interface EmailLog {
 
 export interface AgentRoomMessage {
   id: string;
-  senderType: 'user' | 'agent';
+  roomId?: string;
+  senderType: 'user' | 'agent' | 'system';
   senderName: string;
   agentId?: string;
   content: string;
   providerUsed?: string;
   latencyMs?: number;
   createdAt: string;
+  visibleTo?: string[];
+  hiddenFrom?: string[];
+}
+
+export interface RoomParticipant {
+  name: string;
+  role: 'owner' | 'member' | 'guest';
+  lastSeenAt: string;
+}
+
+export interface AgentRoom {
+  id: string;
+  name: string;
+  type: 'group' | 'dm';
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  allowedUsers?: string[];
+  dmParticipants?: [string, string];
+  participants: RoomParticipant[];
+  messages: AgentRoomMessage[];
 }
 
 export interface RoomInvite {
@@ -162,5 +184,7 @@ export interface AppState {
   emailConfig: EmailConfig;
   emailLogs: EmailLog[];
   agentRoom: AgentRoomMessage[];
+  agentRooms: AgentRoom[];
+  roomMembers: RoomParticipant[];
   invites: RoomInvite[];
 }

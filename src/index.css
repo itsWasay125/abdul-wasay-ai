@@ -18,17 +18,17 @@
 
 [data-theme="light"] {
   color-scheme: light;
-  --bg: #f6f5f1;
-  --surface: #ffffff;
-  --surface-2: #eeede7;
-  --glass: rgba(255, 255, 255, 0.85);
-  --border: rgba(24, 26, 25, 0.1);
-  --border-strong: rgba(24, 26, 25, 0.2);
-  --text: #181a19;
-  --muted: #5c615b;
-  --accent: #181a19;
-  --accent-ink: #f6f5f1;
-  --accent-soft: #dde2d7;
+  --bg: #ffffff;
+  --surface: #f7f8f9;
+  --surface-2: #eef0f2;
+  --glass: rgba(255, 255, 255, 0.92);
+  --border: rgba(17, 19, 18, 0.1);
+  --border-strong: rgba(17, 19, 18, 0.2);
+  --text: #111312;
+  --muted: #5a605d;
+  --accent: #111312;
+  --accent-ink: #ffffff;
+  --accent-soft: #e6e9ec;
 }
 
 @layer base {
@@ -61,9 +61,9 @@
 }
 
 [data-theme="light"] .moon-hero-bg {
-  background-color: #f6f5f1;
+  background-color: #ffffff;
   background-image:
-    radial-gradient(60% 45% at 50% 60%, rgba(221, 226, 215, 0.65) 0%, rgba(246, 245, 241, 0) 75%);
+    radial-gradient(60% 45% at 50% 60%, rgba(238, 240, 242, 0.9) 0%, rgba(255, 255, 255, 0) 75%);
 }
 
 .tabular-nums {

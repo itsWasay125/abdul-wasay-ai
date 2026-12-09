@@ -1,109 +1,473 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowUp, BookOpen, Check, Copy, Link2, Trash2, UserPlus, Users, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  ArrowUp,
+  BookOpen,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Hash,
+  Link2,
+  Lock,
+  LogIn,
+  MessageCircle,
+  Moon,
+  PanelLeft,
+  Plus,
+  Sun,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import { apiRequest } from '../api';
 import { MarkdownText } from './MarkdownText';
 import { ThinkingIndicator } from './ThinkingIndicator';
-import type { AgentRoomMessage, RoomInvite } from '../types';
+import type { AgentRoomMessage, AgentRoomSummary, RoomInvite, RoomParticipant } from '../types';
+
+export type TargetAgentOption = 'planner' | 'coder' | 'reviewer' | 'none';
+type AudienceMode = 'everyone' | 'only' | 'hide';
 
 interface AgentRoomViewProps {
   messages: AgentRoomMessage[];
+  initialRooms?: AgentRoomSummary[];
+  initialParticipants?: RoomParticipant[];
   docCount: number;
   invites?: RoomInvite[];
   isOwner?: boolean;
   currentUserName?: string;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
   guestMode?: { token: string; name: string };
   onMessagesChange: (msgs: AgentRoomMessage[]) => void;
   onInvitesChange?: (invites: RoomInvite[]) => void;
+  onDirectLoginSuccess?: (token: string, role: 'owner' | 'member', userName: string) => Promise<void>;
 }
 
-const AGENT_TAGS = ['@planner', '@coder', '@reviewer'] as const;
+const DEFAULT_ROOM_ID = 'room-general';
+
+const TARGET_TABS: ReadonlyArray<{ id: TargetAgentOption; label: string }> = [
+  { id: 'planner', label: '@Planner' },
+  { id: 'coder', label: '@Coder' },
+  { id: 'reviewer', label: '@Reviewer' },
+  { id: 'none', label: 'Team Only' },
+];
+
+function normName(s: string): string {
+  return s.trim().toLowerCase();
+}
+
+function formatTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function isRecentlyActive(lastSeenAt: string): boolean {
+  const ts = Date.parse(lastSeenAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts < 2 * 60 * 1000;
+}
+
+function messageSignature(list: AgentRoomMessage[]): string {
+  if (list.length === 0) return '';
+  return list.map((m) => m.id).join(',');
+}
 
 export function AgentRoomView({
   messages,
+  initialRooms = [],
+  initialParticipants = [],
   docCount,
   invites = [],
   isOwner = true,
   currentUserName,
+  theme,
+  onToggleTheme,
   guestMode,
   onMessagesChange,
   onInvitesChange,
+  onDirectLoginSuccess,
 }: AgentRoomViewProps) {
+  const currentName = guestMode
+    ? guestMode.name
+    : currentUserName || (isOwner ? 'Abdul Wasay' : 'Member');
+  const guestToken = guestMode?.token;
+
+  const [rooms, setRooms] = useState<AgentRoomSummary[]>(() =>
+    initialRooms.length > 0
+      ? initialRooms
+      : [
+          {
+            id: DEFAULT_ROOM_ID,
+            name: 'General',
+            type: 'group',
+            createdBy: 'Abdul Wasay',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            participantCount: 1,
+            messageCount: messages.length,
+          },
+        ],
+  );
+  const [participants, setParticipants] = useState<RoomParticipant[]>(initialParticipants);
+  const [activeRoomId, setActiveRoomId] = useState<string>(DEFAULT_ROOM_ID);
+  const [roomMessages, setRoomMessages] = useState<AgentRoomMessage[]>(messages);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Composer state
   const [input, setInput] = useState('');
+  const [selectedTarget, setSelectedTarget] = useState<TargetAgentOption | null>(null);
   const [useRag, setUseRag] = useState(true);
   const [sending, setSending] = useState(false);
   const [pendingMsg, setPendingMsg] = useState<AgentRoomMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Audience / visibility controls for group chat
+  const [audienceOpen, setAudienceOpen] = useState(false);
+  const [audienceMode, setAudienceMode] = useState<AudienceMode>('everyone');
+  const [audienceUsers, setAudienceUsers] = useState<string[]>([]);
+
+  // New Room creation state
+  const [showNewRoom, setShowNewRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomAllowed, setNewRoomAllowed] = useState<string[]>([]);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+
+  // Invite drawer (Owner only)
   const [showInvite, setShowInvite] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [creatingInvite, setCreatingInvite] = useState(false);
   const [latestLink, setLatestLink] = useState<string | null>(null);
   const [inviteNotice, setInviteNotice] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const currentName = guestMode ? guestMode.name : currentUserName || (isOwner ? 'Abdul Wasay' : 'Member');
-  const guestToken = guestMode?.token;
-  const msgCountRef = useRef(messages.length);
-  msgCountRef.current = messages.length;
+  // Direct Member/Owner Login modal inside Agent Room
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [loginName, setLoginName] = useState(currentName);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const audienceRef = useRef<HTMLDivElement | null>(null);
+  const roomCacheRef = useRef<Map<string, AgentRoomMessage[]>>(
+    new Map([[DEFAULT_ROOM_ID, messages]]),
+  );
+  const sendingRef = useRef(false);
+  sendingRef.current = sending;
+  const sigRef = useRef(messageSignature(roomMessages));
+  sigRef.current = messageSignature(roomMessages);
   const onMessagesChangeRef = useRef(onMessagesChange);
   onMessagesChangeRef.current = onMessagesChange;
+  const skipAuth = Boolean(guestToken);
 
-  // Live 2.5s sync (pauses when tab is hidden; primitive deps avoid interval churn)
+  const activeRoom = useMemo(
+    () => rooms.find((r) => r.id === activeRoomId) ?? rooms[0] ?? null,
+    [rooms, activeRoomId],
+  );
+  const isDmRoom = activeRoom?.type === 'dm';
+
+  const otherParticipants = useMemo(() => {
+    const me = normName(currentName);
+    const seen = new Set<string>();
+    const list: RoomParticipant[] = [];
+    for (const p of participants) {
+      const k = normName(p.name);
+      if (!k || k === me || k === 'guest' || seen.has(k)) continue;
+      seen.add(k);
+      list.push(p);
+    }
+    return list.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+  }, [participants, currentName]);
+
+  const groupRooms = useMemo(() => rooms.filter((r) => r.type === 'group'), [rooms]);
+  const dmRooms = useMemo(() => rooms.filter((r) => r.type === 'dm'), [rooms]);
+
+  const activeRoomTitle = useMemo(() => {
+    if (!activeRoom) return 'General';
+    if (activeRoom.type === 'dm' && activeRoom.dmParticipants) {
+      const other = activeRoom.dmParticipants.find((p) => normName(p) !== normName(currentName));
+      return other || activeRoom.name;
+    }
+    return activeRoom.name;
+  }, [activeRoom, currentName]);
+
+  // Close audience popover on outside click or Escape
   useEffect(() => {
-    const pollUrl = guestToken
-      ? `/api/agent-room?invite=${encodeURIComponent(guestToken)}`
-      : '/api/agent-room';
+    if (!audienceOpen) return;
+    function onPointerDown(ev: MouseEvent) {
+      if (audienceRef.current && !audienceRef.current.contains(ev.target as Node)) {
+        setAudienceOpen(false);
+      }
+    }
+    function onKeyDown(ev: KeyboardEvent) {
+      if (ev.key === 'Escape') setAudienceOpen(false);
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [audienceOpen]);
+
+  // Reset audience picker when switching rooms; immediately show cached room messages (no flash of previous room)
+  useEffect(() => {
+    setAudienceMode('everyone');
+    setAudienceUsers([]);
+    setAudienceOpen(false);
+    setError(null);
+    setRoomMessages(roomCacheRef.current.get(activeRoomId) ?? []);
+    if (isDmRoom) {
+      setSelectedTarget('none');
+    } else {
+      setSelectedTarget((prev) => (prev === 'none' ? null : prev));
+    }
+  }, [activeRoomId, isDmRoom]);
+
+  // Announce join & load room state when entering a room
+  useEffect(() => {
+    let cancelled = false;
+    apiRequest<{
+      roomId: string;
+      messages: AgentRoomMessage[];
+      rooms: AgentRoomSummary[];
+      participants: RoomParticipant[];
+    }>('/api/agent-room/join', {
+      method: 'POST',
+      skipAuth,
+      body: JSON.stringify({
+        roomId: activeRoomId,
+        senderName: currentName,
+        inviteToken: guestToken,
+      }),
+    })
+      .then((res) => {
+        if (cancelled) return;
+        roomCacheRef.current.set(res.roomId, res.messages);
+        if (res.roomId !== activeRoomId) {
+          setActiveRoomId(res.roomId);
+        }
+        setRoomMessages(res.messages);
+        setRooms(res.rooms);
+        setParticipants(res.participants);
+        if (res.roomId === DEFAULT_ROOM_ID) {
+          onMessagesChangeRef.current(res.messages);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRoomId, currentName, guestToken, skipAuth]);
+
+  // Live 2.5s sync (paused while sending or tab hidden; compares full ID signature to prevent lost messages)
+  useEffect(() => {
+    const params = new URLSearchParams({ roomId: activeRoomId, userName: currentName });
+    if (guestToken) params.set('invite', guestToken);
+    const pollUrl = `/api/agent-room?${params.toString()}`;
+
     const id = setInterval(() => {
-      if (document.hidden) return;
-      apiRequest<{ agentRoom: AgentRoomMessage[] }>(pollUrl)
+      if (document.hidden || sendingRef.current) return;
+      apiRequest<{
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+        participants: RoomParticipant[];
+      }>(pollUrl, { skipAuth })
         .then((res) => {
-          if (res.agentRoom.length !== msgCountRef.current) {
-            onMessagesChangeRef.current(res.agentRoom);
+          if (sendingRef.current) return;
+          setRooms(res.rooms);
+          setParticipants(res.participants);
+          roomCacheRef.current.set(res.roomId, res.messages);
+          if (res.roomId !== activeRoomId) {
+            setActiveRoomId(res.roomId);
+            setRoomMessages(res.messages);
+            return;
+          }
+          const nextSig = messageSignature(res.messages);
+          if (nextSig !== sigRef.current) {
+            setRoomMessages(res.messages);
+            if (res.roomId === DEFAULT_ROOM_ID) {
+              onMessagesChangeRef.current(res.messages);
+            }
           }
         })
         .catch(() => {});
     }, 2500);
     return () => clearInterval(id);
-  }, [guestToken]);
+  }, [activeRoomId, currentName, guestToken, skipAuth]);
 
-  const displayedMessages = pendingMsg ? [...messages, pendingMsg] : messages;
+  const displayedMessages = pendingMsg ? [...roomMessages, pendingMsg] : roomMessages;
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [displayedMessages.length, sending]);
 
+  function toggleAudienceUser(name: string) {
+    setAudienceUsers((prev) =>
+      prev.includes(name) ? prev.filter((u) => u !== name) : [...prev, name],
+    );
+  }
+
   async function handleSend(e: FormEvent) {
     e.preventDefault();
     const text = input.trim();
     if (!text || sending) return;
+    if (!selectedTarget) {
+      setError('Select @Planner, @Coder, @Reviewer, or Team Only before sending.');
+      return;
+    }
+    if (!isDmRoom && audienceMode === 'only' && audienceUsers.length === 0) {
+      setError('Select at least one person for private visibility, or switch back to Everyone.');
+      return;
+    }
+    if (!isDmRoom && audienceMode === 'hide' && audienceUsers.length === 0) {
+      setError('Select at least one person to hide this message from, or switch back to Everyone.');
+      return;
+    }
+
     setError(null);
+    setAudienceOpen(false);
     setInput('');
+
+    const visibleTo =
+      !isDmRoom && audienceMode === 'only' && audienceUsers.length > 0 ? audienceUsers : undefined;
+    const hiddenFrom =
+      !isDmRoom && audienceMode === 'hide' && audienceUsers.length > 0 ? audienceUsers : undefined;
+
     setPendingMsg({
       id: `pending-${Date.now()}`,
+      roomId: activeRoomId,
       senderName: currentName,
       senderType: 'user',
       content: text,
+      visibleTo: visibleTo ? [...visibleTo, currentName] : undefined,
+      hiddenFrom,
       createdAt: new Date().toISOString(),
     });
     setSending(true);
     try {
-      const res = await apiRequest<{ agentRoom: AgentRoomMessage[] }>('/api/agent-room/message', {
+      const res = await apiRequest<{
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+        participants: RoomParticipant[];
+      }>('/api/agent-room/message', {
         method: 'POST',
+        skipAuth,
         body: JSON.stringify({
+          roomId: activeRoomId,
           message: text,
+          targetAgent: selectedTarget,
           useRag,
           senderName: currentName,
-          inviteToken: guestMode?.token,
+          inviteToken: guestToken,
+          visibleTo,
+          hiddenFrom,
         }),
       });
       setPendingMsg(null);
-      onMessagesChange(res.agentRoom);
+      roomCacheRef.current.set(res.roomId, res.messages);
+      setRoomMessages(res.messages);
+      setRooms(res.rooms);
+      setParticipants(res.participants);
+      if (res.roomId === DEFAULT_ROOM_ID) {
+        onMessagesChange(res.messages);
+      }
     } catch (err) {
       setPendingMsg(null);
       setInput(text);
       setError(err instanceof Error ? err.message : 'Agent room request failed');
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleCreateRoom(e: FormEvent) {
+    e.preventDefault();
+    const name = newRoomName.trim();
+    if (!name || creatingRoom) return;
+    setCreatingRoom(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+        participants: RoomParticipant[];
+      }>('/api/agent-room/rooms', {
+        method: 'POST',
+        skipAuth,
+        body: JSON.stringify({
+          type: 'group',
+          name,
+          allowedUsers: newRoomAllowed.length > 0 ? newRoomAllowed : undefined,
+          senderName: currentName,
+          inviteToken: guestToken,
+        }),
+      });
+      roomCacheRef.current.set(res.roomId, res.messages);
+      setRooms(res.rooms);
+      setParticipants(res.participants);
+      setActiveRoomId(res.roomId);
+      setRoomMessages(res.messages);
+      setNewRoomName('');
+      setNewRoomAllowed([]);
+      setShowNewRoom(false);
+      setSidebarOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create room');
+    } finally {
+      setCreatingRoom(false);
+    }
+  }
+
+  async function handleOpenDm(targetUser: string) {
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+        participants: RoomParticipant[];
+      }>('/api/agent-room/rooms', {
+        method: 'POST',
+        skipAuth,
+        body: JSON.stringify({
+          type: 'dm',
+          targetUser,
+          senderName: currentName,
+          inviteToken: guestToken,
+        }),
+      });
+      roomCacheRef.current.set(res.roomId, res.messages);
+      setRooms(res.rooms);
+      setParticipants(res.participants);
+      setActiveRoomId(res.roomId);
+      setRoomMessages(res.messages);
+      setSidebarOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to open direct chat');
+    }
+  }
+
+  async function handleDeleteRoom(roomId: string) {
+    try {
+      const params = new URLSearchParams({ userName: currentName });
+      if (guestToken) params.set('invite', guestToken);
+      const res = await apiRequest<{ rooms: AgentRoomSummary[] }>(
+        `/api/agent-room/rooms/${encodeURIComponent(roomId)}?${params.toString()}`,
+        { method: 'DELETE', skipAuth },
+      );
+      roomCacheRef.current.delete(roomId);
+      setRooms(res.rooms);
+      if (activeRoomId === roomId) {
+        setActiveRoomId(DEFAULT_ROOM_ID);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete room');
     }
   }
 
@@ -126,7 +490,7 @@ export function AgentRoomView({
       setLatestLink(res.link);
       setInviteEmail('');
       navigator.clipboard?.writeText(res.link).catch(() => {});
-      setInviteNotice(res.emailStatus || 'Invite link created & copied to clipboard!');
+      setInviteNotice(res.emailStatus || 'Invite link created and copied');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to create invite');
     } finally {
@@ -140,8 +504,39 @@ export function AgentRoomView({
   }
 
   async function handleClear() {
-    await apiRequest('/api/agent-room', { method: 'DELETE' });
-    onMessagesChange([]);
+    await apiRequest(`/api/agent-room?roomId=${encodeURIComponent(activeRoomId)}`, {
+      method: 'DELETE',
+    });
+    setRoomMessages([]);
+    if (activeRoomId === DEFAULT_ROOM_ID) {
+      onMessagesChange([]);
+    }
+  }
+
+  async function handleDirectLogin(e: FormEvent) {
+    e.preventDefault();
+    if (!loginPassword.trim() || loggingIn) return;
+    setLoggingIn(true);
+    setLoginError(null);
+    try {
+      const res = await apiRequest<{ token: string; role: 'owner' | 'member'; userName: string }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          skipAuth: true,
+          body: JSON.stringify({ password: loginPassword, name: loginName.trim() || currentName }),
+        },
+      );
+      setLoginPassword('');
+      setShowLoginModal(false);
+      if (onDirectLoginSuccess) {
+        await onDirectLoginSuccess(res.token, res.role, res.userName);
+      }
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Sign-in failed');
+    } finally {
+      setLoggingIn(false);
+    }
   }
 
   function copyUrl(url: string) {
@@ -151,255 +546,845 @@ export function AgentRoomView({
     });
   }
 
+  const audienceButtonLabel = useMemo(() => {
+    if (audienceMode === 'only' && audienceUsers.length > 0) {
+      return `Only ${audienceUsers.length}`;
+    }
+    if (audienceMode === 'hide' && audienceUsers.length > 0) {
+      return `Hide from ${audienceUsers.length}`;
+    }
+    return 'Everyone';
+  }, [audienceMode, audienceUsers]);
+
+  const activeCount = useMemo(
+    () => participants.filter((p) => isRecentlyActive(p.lastSeenAt)).length,
+    [participants],
+  );
+
   return (
-    <div className="h-full flex flex-col bg-[var(--bg)]">
-      <div className="px-7 py-4 border-b border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div>
-          <h1 className="text-[20px] font-semibold text-[var(--text)] flex items-center gap-2.5">
-            <Users className="w-5 h-5" />
-            <span>AI Agent Room</span>
-            {guestMode ? (
-              <span className="text-[13px] font-mono px-2.5 py-0.5 rounded-md bg-[var(--surface-2)] text-[var(--muted)]">
-                Guest: {guestMode.name}
-              </span>
-            ) : null}
-          </h1>
-          <p className="text-[14px] text-[var(--muted)]">
-            Live group chat with teammates + @Planner, @Coder, and @Reviewer
-          </p>
-        </div>
+    <div className="h-full flex bg-[var(--bg)] text-[var(--text)] relative overflow-hidden">
+      {/* Mobile Sidebar Backdrop */}
+      {sidebarOpen ? (
+        <div
+          onClick={() => setSidebarOpen(false)}
+          className="fixed inset-0 z-30 bg-black/45 lg:hidden"
+        />
+      ) : null}
 
-        <div className="flex flex-wrap items-center gap-2">
-          {!guestMode && isOwner ? (
+      {/* Left Rooms & Direct Messages Sidebar */}
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-[260px] shrink-0 border-r border-[var(--border)] bg-[var(--surface)] flex flex-col transition-transform duration-200 lg:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="px-4 py-3.5 border-b border-[var(--border)] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Users className="w-4 h-4 text-[var(--muted)] shrink-0" strokeWidth={1.75} />
+            <span className="text-[14px] font-semibold truncate">Agent Rooms</span>
+          </div>
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setShowInvite((v) => !v)}
-              className="h-9 px-3.5 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer hover:opacity-90"
+              onClick={() => setShowNewRoom((v) => !v)}
+              className="h-8 px-2.5 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[12.5px] font-medium flex items-center gap-1 cursor-pointer hover:opacity-90 transition-opacity"
             >
-              <UserPlus className="w-4 h-4" />
-              <span>Invite</span>
+              <Plus className="w-3.5 h-3.5" strokeWidth={2} />
+              <span>New</span>
             </button>
-          ) : null}
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              className="lg:hidden h-8 w-8 rounded-lg text-[var(--muted)] hover:text-[var(--text)] flex items-center justify-center cursor-pointer"
+              aria-label="Close rooms panel"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
 
-          <button
-            type="button"
-            onClick={() => setUseRag((prev) => !prev)}
-            className={`h-9 px-3 rounded-xl border text-[13px] font-medium flex items-center gap-1.5 cursor-pointer ${
-              useRag
-                ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)]'
-                : 'border-[var(--border)] text-[var(--muted)]'
-            }`}
+        {/* Inline New Room Creator */}
+        {showNewRoom ? (
+          <form
+            onSubmit={handleCreateRoom}
+            className="p-3 border-b border-[var(--border)] bg-[var(--surface-2)]/60 space-y-2.5 shrink-0"
           >
-            <BookOpen className="w-3.5 h-3.5" />
-            <span>RAG ({docCount})</span>
-          </button>
-
-          {!guestMode && isOwner && messages.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => void handleClear()}
-              className="h-9 px-3 rounded-xl border border-[var(--border)] text-[13px] text-[var(--muted)] hover:text-red-400 flex items-center gap-1.5 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Clear</span>
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {/* Invite Drawer (Owner Only) */}
-      {!guestMode && showInvite ? (
-        <div className="px-7 py-5 border-b border-[var(--border)] bg-[var(--surface-2)]/60 shrink-0">
-          <div className="max-w-[840px] mx-auto space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text)]">
-                  Invite a teammate or friend to this Agent Room
-                </h2>
-                <p className="text-[13.5px] text-[var(--muted)]">
-                  Guests only see this room — your private chats, API keys, and settings stay hidden.
-                </p>
+            <input
+              type="text"
+              value={newRoomName}
+              onChange={(e) => setNewRoomName(e.target.value)}
+              placeholder="Room name"
+              autoFocus
+              className="w-full h-9 px-3 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+            />
+            {otherParticipants.length > 0 ? (
+              <div className="space-y-1">
+                <div className="text-[12px] text-[var(--muted)]">
+                  Limit access (leave unchecked for everyone)
+                </div>
+                <div className="max-h-24 overflow-y-auto space-y-1">
+                  {otherParticipants.map((p) => {
+                    const checked = newRoomAllowed.includes(p.name);
+                    return (
+                      <label
+                        key={p.name}
+                        className="flex items-center gap-2 text-[13px] text-[var(--text)] cursor-pointer select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setNewRoomAllowed((prev) =>
+                              prev.includes(p.name)
+                                ? prev.filter((u) => u !== p.name)
+                                : [...prev, p.name],
+                            )
+                          }
+                        />
+                        <span className="truncate">{p.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowInvite(false)}
-                className="p-1.5 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateInvite} className="flex flex-wrap gap-2.5">
-              <input
-                type="email"
-                value={inviteEmail}
-                onChange={(e) => setInviteEmail(e.target.value)}
-                placeholder="Optional: teammate email to auto-send invite (or leave blank for link)"
-                className="flex-1 min-w-[260px] h-10 px-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-              />
+            ) : null}
+            <div className="flex items-center gap-2">
               <button
                 type="submit"
-                disabled={creatingInvite}
-                className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-semibold flex items-center gap-2 cursor-pointer"
+                disabled={!newRoomName.trim() || creatingRoom}
+                className="flex-1 h-8 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium disabled:opacity-40 cursor-pointer"
               >
-                <Link2 className="w-4 h-4" />
-                <span>{creatingInvite ? 'Creating...' : inviteEmail.trim() ? 'Send & Copy Link' : 'Generate Invite Link'}</span>
+                {creatingRoom ? 'Creating...' : 'Create room'}
               </button>
-            </form>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNewRoom(false);
+                  setNewRoomName('');
+                  setNewRoomAllowed([]);
+                }}
+                className="h-8 px-2.5 rounded-lg border border-[var(--border)] text-[12.5px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : null}
 
-            {inviteNotice ? (
-              <div className="text-[13.5px] text-[var(--text)]">{inviteNotice}</div>
+        <div className="flex-1 overflow-y-auto p-3 space-y-5">
+          {/* Group Rooms */}
+          <div className="space-y-1">
+            <div className="px-2 py-1 text-[12px] font-medium text-[var(--muted)] flex items-center justify-between">
+              <span>Group rooms</span>
+              <span className="font-mono tabular-nums">{groupRooms.length}</span>
+            </div>
+            {groupRooms.map((room) => {
+              const selected = room.id === activeRoomId;
+              const isPrivate = Boolean(room.allowedUsers && room.allowedUsers.length > 0);
+              const canDel =
+                room.id !== DEFAULT_ROOM_ID &&
+                (isOwner || normName(room.createdBy) === normName(currentName));
+              return (
+                <div
+                  key={room.id}
+                  onClick={() => {
+                    setActiveRoomId(room.id);
+                    setSidebarOpen(false);
+                  }}
+                  className={`group flex items-center justify-between gap-2 px-2.5 h-9 rounded-lg text-[13.5px] cursor-pointer transition-colors ${
+                    selected
+                      ? 'bg-[var(--surface-2)] text-[var(--text)] font-medium border border-[var(--border-strong)]'
+                      : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)] border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {isPrivate ? (
+                      <Lock className="w-3.5 h-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                    ) : (
+                      <Hash className="w-3.5 h-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                    )}
+                    <span className="truncate">{room.name}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[11.5px] font-mono tabular-nums text-[var(--muted)]">
+                      {room.messageCount}
+                    </span>
+                    {canDel ? (
+                      <button
+                        type="button"
+                        aria-label="Delete room"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteRoom(room.id);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Active Direct Messages */}
+          {dmRooms.length > 0 ? (
+            <div className="space-y-1">
+              <div className="px-2 py-1 text-[12px] font-medium text-[var(--muted)] flex items-center justify-between">
+                <span>Personal chats</span>
+                <span className="font-mono tabular-nums">{dmRooms.length}</span>
+              </div>
+              {dmRooms.map((dm) => {
+                const selected = dm.id === activeRoomId;
+                const otherName =
+                  dm.dmParticipants?.find((p) => normName(p) !== normName(currentName)) || dm.name;
+                return (
+                  <div
+                    key={dm.id}
+                    onClick={() => {
+                      setActiveRoomId(dm.id);
+                      setSidebarOpen(false);
+                    }}
+                    className={`group flex items-center justify-between gap-2 px-2.5 h-9 rounded-lg text-[13.5px] cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-[var(--surface-2)] text-[var(--text)] font-medium border border-[var(--border-strong)]'
+                        : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)] border border-transparent'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <MessageCircle className="w-3.5 h-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                      <span className="truncate">{otherName}</span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-[11.5px] font-mono tabular-nums text-[var(--muted)]">
+                        {dm.messageCount}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Close direct chat"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteRoom(dm.id);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {/* People Directory (Click to start a Personal Chat) */}
+          <div className="space-y-1">
+            <div className="px-2 py-1 text-[12px] font-medium text-[var(--muted)] flex items-center justify-between">
+              <span>People</span>
+              <span className="font-mono tabular-nums">{otherParticipants.length + 1}</span>
+            </div>
+            <div className="px-2.5 h-8 rounded-lg flex items-center justify-between gap-2 text-[13px] text-[var(--text)]">
+              <span className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                <span className="truncate font-medium">{currentName} (You)</span>
+              </span>
+              <span className="text-[11px] font-mono text-[var(--muted)]">
+                {guestMode ? 'guest' : isOwner ? 'owner' : 'member'}
+              </span>
+            </div>
+            {otherParticipants.length === 0 ? (
+              <div className="px-2.5 py-2 text-[12.5px] text-[var(--muted)]">
+                Invite teammates to start direct chats
+              </div>
+            ) : (
+              otherParticipants.map((p) => {
+                const online = isRecentlyActive(p.lastSeenAt);
+                return (
+                  <button
+                    key={p.name}
+                    type="button"
+                    onClick={() => void handleOpenDm(p.name)}
+                    title={`Open personal chat with ${p.name}`}
+                    className="w-full px-2.5 h-9 rounded-lg flex items-center justify-between gap-2 text-[13px] text-[var(--muted)] hover:bg-[var(--surface-2)]/70 hover:text-[var(--text)] transition-colors cursor-pointer text-left"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          online ? 'bg-emerald-500' : 'bg-[var(--border-strong)]'
+                        }`}
+                      />
+                      <span className="truncate">{p.name}</span>
+                    </span>
+                    <span className="text-[11.5px] text-[var(--muted)] shrink-0">Message</span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Conversation Stage */}
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {/* Top Header */}
+        <header className="px-4 sm:px-6 py-3.5 border-b border-[var(--border)] bg-[var(--surface)] flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="lg:hidden h-9 w-9 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center cursor-pointer shrink-0"
+              aria-label="Open rooms"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-[17px] font-semibold text-[var(--text)] flex items-center gap-1.5 truncate">
+                  {isDmRoom ? (
+                    <Lock className="w-4 h-4 text-[var(--muted)] shrink-0" strokeWidth={1.75} />
+                  ) : (
+                    <Hash className="w-4 h-4 text-[var(--muted)] shrink-0" strokeWidth={1.75} />
+                  )}
+                  <span className="truncate">{activeRoomTitle}</span>
+                </h1>
+                {guestMode ? (
+                  <span className="text-[12px] font-mono px-2 py-0.5 rounded-md bg-[var(--surface-2)] border border-[var(--border)] text-[var(--muted)]">
+                    Guest: {guestMode.name}
+                  </span>
+                ) : null}
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-mono text-[var(--muted)] tabular-nums">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  {Math.max(1, activeCount)} active
+                </span>
+              </div>
+              <p className="text-[13px] text-[var(--muted)] truncate">
+                {isDmRoom
+                  ? 'Private direct chat — only visible to you and this person'
+                  : 'Select one @Agent tab or Team Only below to reply'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              title={theme === 'dark' ? 'Switch to White theme' : 'Switch to Dark theme'}
+              className="h-9 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+            </button>
+
+            {guestMode && onDirectLoginSuccess ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginName(currentName);
+                  setLoginError(null);
+                  setShowLoginModal(true);
+                }}
+                className="h-9 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium flex items-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Member Login</span>
+              </button>
             ) : null}
 
-            {latestLink ? (
-              <div className="flex items-center gap-2 p-2.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)]">
-                <code className="flex-1 text-[13px] font-mono text-[var(--text)] truncate px-1">
-                  {latestLink}
-                </code>
+            {!guestMode && isOwner ? (
+              <button
+                type="button"
+                onClick={() => setShowInvite((v) => !v)}
+                className="h-9 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium flex items-center gap-1.5 cursor-pointer hover:opacity-90 transition-opacity"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>Invite</span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              onClick={() => setUseRag((prev) => !prev)}
+              className={`h-9 px-3 rounded-lg border text-[13px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                useRag
+                  ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)]'
+                  : 'border-[var(--border)] text-[var(--muted)]'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span className="tabular-nums">RAG ({docCount})</span>
+            </button>
+
+            {!guestMode && isOwner && roomMessages.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => void handleClear()}
+                className="h-9 px-3 rounded-lg border border-[var(--border)] text-[13px] text-[var(--muted)] hover:text-red-400 flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        {/* Direct Login Modal (for Guests inside AI Agent Room) */}
+        {showLoginModal ? (
+          <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleDirectLogin}
+              className="w-full max-w-[400px] rounded-2xl bg-[var(--surface)] border border-[var(--border-strong)] p-6 space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-[18px] font-semibold text-[var(--text)]">Sign in to workspace</h2>
                 <button
                   type="button"
-                  onClick={() => copyUrl(latestLink)}
-                  className="h-8 px-3 rounded-lg bg-[var(--surface-2)] text-[13px] text-[var(--text)] flex items-center gap-1.5 cursor-pointer shrink-0"
+                  onClick={() => setShowLoginModal(false)}
+                  className="p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                  aria-label="Close login"
                 >
-                  {copiedLink === latestLink ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedLink === latestLink ? 'Copied' : 'Copy'}</span>
+                  <X className="w-4 h-4" />
                 </button>
+              </div>
+              <p className="text-[13.5px] text-[var(--muted)]">
+                Enter your member or owner password to unlock full chat history and tools directly from this room.
+              </p>
+              <div className="space-y-3">
+                <input
+                  type="text"
+                  value={loginName}
+                  onChange={(e) => setLoginName(e.target.value)}
+                  placeholder="Your name"
+                  className="w-full h-10 px-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Member or owner password"
+                  className="w-full h-10 px-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                {loginError ? (
+                  <div className="text-[13px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-2">
+                    {loginError}
+                  </div>
+                ) : null}
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowLoginModal(false)}
+                  className="h-10 px-4 rounded-lg border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={loggingIn || !loginPassword.trim()}
+                  className="h-10 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13.5px] font-medium disabled:opacity-40 cursor-pointer"
+                >
+                  {loggingIn ? 'Signing in...' : 'Sign in'}
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : null}
+
+        {/* Invite Drawer (Owner Only) */}
+        {!guestMode && showInvite ? (
+          <div className="px-6 py-4 border-b border-[var(--border)] bg-[var(--surface-2)]/60 shrink-0">
+            <div className="max-w-[820px] mx-auto space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-[15px] font-semibold text-[var(--text)]">
+                    Invite a teammate to this Agent Room
+                  </h2>
+                  <p className="text-[13px] text-[var(--muted)]">
+                    Guests only see the Agent Room. Private chats, API keys, and settings stay hidden.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowInvite(false)}
+                  className="p-1.5 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateInvite} className="flex flex-wrap gap-2">
+                <input
+                  type="email"
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                  placeholder="Optional teammate email, or leave blank for a link"
+                  className="flex-1 min-w-[240px] h-10 px-3.5 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+                />
+                <button
+                  type="submit"
+                  disabled={creatingInvite}
+                  className="h-10 px-4 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13.5px] font-medium flex items-center gap-2 cursor-pointer"
+                >
+                  <Link2 className="w-4 h-4" />
+                  <span>
+                    {creatingInvite
+                      ? 'Creating...'
+                      : inviteEmail.trim()
+                        ? 'Send and copy link'
+                        : 'Generate link'}
+                  </span>
+                </button>
+              </form>
+
+              {inviteNotice ? (
+                <div className="text-[13px] text-[var(--text)]">{inviteNotice}</div>
+              ) : null}
+
+              {latestLink ? (
+                <div className="flex items-center gap-2 p-2 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)]">
+                  <code className="flex-1 text-[12.5px] font-mono text-[var(--text)] truncate px-1">
+                    {latestLink}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => copyUrl(latestLink)}
+                    className="h-8 px-3 rounded-md bg-[var(--surface-2)] text-[12.5px] text-[var(--text)] flex items-center gap-1.5 cursor-pointer shrink-0"
+                  >
+                    {copiedLink === latestLink ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedLink === latestLink ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              ) : null}
+
+              {invites.length > 0 ? (
+                <div className="space-y-1.5 pt-1">
+                  {invites.slice(0, 4).map((inv) => {
+                    const url = `${window.location.origin}/?invite=${inv.token}`;
+                    return (
+                      <div
+                        key={inv.id}
+                        className="flex items-center justify-between gap-2 text-[12.5px] px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--border)]"
+                      >
+                        <span className="truncate font-mono text-[var(--muted)]">
+                          {inv.email || 'Shareable link'}{' '}
+                          {inv.acceptedBy ? `· joined by ${inv.acceptedBy}` : '· pending'}
+                        </span>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => copyUrl(url)}
+                            className="text-[var(--text)] hover:underline cursor-pointer"
+                          >
+                            {copiedLink === url ? 'Copied' : 'Copy'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRevokeInvite(inv.id)}
+                            className="text-red-400 hover:underline cursor-pointer"
+                          >
+                            Revoke
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Message Thread */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
+          <div className="max-w-[820px] mx-auto space-y-5">
+            {displayedMessages.length === 0 ? (
+              <div className="pt-12 text-center space-y-2.5">
+                <h2 className="text-[20px] font-semibold text-[var(--text)]">
+                  {isDmRoom ? `Personal chat with ${activeRoomTitle}` : `Start in #${activeRoomTitle}`}
+                </h2>
+                <p className="text-[14.5px] text-[var(--muted)] max-w-[500px] mx-auto">
+                  {isDmRoom
+                    ? 'Messages here are private between you and this person. Choose Direct for human chat, or pick an @Agent tab if you want AI help.'
+                    : 'Choose one @Agent tab below (@Planner, @Coder, or @Reviewer) so only that agent replies, or select Team Only to message teammates.'}
+                </p>
+              </div>
+            ) : (
+              displayedMessages.map((m) => {
+                if (m.senderType === 'system') {
+                  return (
+                    <div key={m.id} className="flex items-center justify-center py-1">
+                      <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[12px] text-[var(--muted)]">
+                        <span>{m.content}</span>
+                        <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                          {formatTime(m.createdAt)}
+                        </span>
+                      </span>
+                    </div>
+                  );
+                }
+
+                const isMe = m.senderType === 'user' && normName(m.senderName) === normName(currentName);
+                const restrictedTo =
+                  m.visibleTo && m.visibleTo.length > 0
+                    ? m.visibleTo.filter((u) => normName(u) !== normName(m.senderName))
+                    : [];
+                const hiddenList = m.hiddenFrom && m.hiddenFrom.length > 0 ? m.hiddenFrom : [];
+
+                return (
+                  <div
+                    key={m.id}
+                    className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                  >
+                    {m.senderType === 'user' ? (
+                      <div className="max-w-[84%] space-y-1">
+                        <div
+                          className={`flex items-center gap-2 text-[12px] font-mono text-[var(--muted)] ${
+                            isMe ? 'justify-end' : 'justify-start'
+                          }`}
+                        >
+                          <span>{m.senderName}</span>
+                          <span className="opacity-70 tabular-nums">{formatTime(m.createdAt)}</span>
+                        </div>
+                        <div
+                          className={`rounded-2xl px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap ${
+                            isMe
+                              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                              : 'bg-[var(--surface)] border border-[var(--border-strong)] text-[var(--text)]'
+                          }`}
+                        >
+                          {m.content}
+                        </div>
+                        {restrictedTo.length > 0 ? (
+                          <div
+                            className={`flex items-center gap-1 text-[11.5px] text-[var(--muted)] ${
+                              isMe ? 'justify-end' : 'justify-start'
+                            }`}
+                          >
+                            <Lock className="w-3 h-3" />
+                            <span>Only visible to {restrictedTo.join(', ')}</span>
+                          </div>
+                        ) : null}
+                        {hiddenList.length > 0 ? (
+                          <div
+                            className={`flex items-center gap-1 text-[11.5px] text-[var(--muted)] ${
+                              isMe ? 'justify-end' : 'justify-start'
+                            }`}
+                          >
+                            <EyeOff className="w-3 h-3" />
+                            <span>Hidden from {hiddenList.join(', ')}</span>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="w-full space-y-2">
+                        <div className="flex items-center gap-2 text-[12.5px] font-mono">
+                          <span className="px-2 py-0.5 rounded-md bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text)] font-medium">
+                            @{m.senderName}
+                          </span>
+                          <span className="text-[11.5px] text-[var(--muted)] tabular-nums">
+                            {formatTime(m.createdAt)}
+                          </span>
+                          {restrictedTo.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)]">
+                              <Lock className="w-3 h-3" />
+                              <span>Private reply</span>
+                            </span>
+                          ) : null}
+                          {hiddenList.length > 0 ? (
+                            <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)]">
+                              <EyeOff className="w-3 h-3" />
+                              <span>Hidden from {hiddenList.join(', ')}</span>
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="pl-1">
+                          <MarkdownText content={m.content} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+
+            {sending && selectedTarget && selectedTarget !== 'none' ? (
+              <ThinkingIndicator label={`@${selectedTarget[0].toUpperCase()}${selectedTarget.slice(1)} is replying`} />
+            ) : null}
+
+            {error ? (
+              <div className="text-[13.5px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-lg px-3.5 py-2">
+                {error}
               </div>
             ) : null}
 
-            {invites.length > 0 ? (
-              <div className="space-y-1.5 pt-1">
-                {invites.slice(0, 4).map((inv) => {
-                  const url = `${window.location.origin}/?invite=${inv.token}`;
+            <div ref={bottomRef} />
+          </div>
+        </div>
+
+        {/* Bottom Composer */}
+        <form
+          onSubmit={handleSend}
+          className="px-4 sm:px-6 py-3.5 border-t border-[var(--border)] bg-[var(--surface)] shrink-0 relative"
+        >
+          <div className="max-w-[820px] mx-auto space-y-2.5">
+            {/* Row 1: Required Single Target Tab + Group Audience Picker */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[12px] text-[var(--muted)] mr-1">Reply from:</span>
+                {TARGET_TABS.map((tab) => {
+                  const active = selectedTarget === tab.id;
+                  const label = tab.id === 'none' && isDmRoom ? 'Direct Chat' : tab.label;
                   return (
-                    <div
-                      key={inv.id}
-                      className="flex items-center justify-between gap-2 text-[13px] px-3 py-2 rounded-lg bg-[var(--surface)] border border-[var(--border)]"
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTarget(tab.id);
+                        setError(null);
+                      }}
+                      className={`h-8 px-3 rounded-lg border text-[12.5px] font-mono transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent font-medium'
+                          : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+                      }`}
                     >
-                      <span className="truncate font-mono text-[var(--muted)]">
-                        {inv.email || 'Shareable link'} {inv.acceptedBy ? `· joined by ${inv.acceptedBy}` : '· pending'}
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => copyUrl(url)}
-                          className="text-[var(--text)] hover:underline cursor-pointer"
-                        >
-                          {copiedLink === url ? 'Copied' : 'Copy'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleRevokeInvite(inv.id)}
-                          className="text-red-400 hover:underline cursor-pointer"
-                        >
-                          Revoke
-                        </button>
-                      </div>
-                    </div>
+                      {label}
+                    </button>
                   );
                 })}
               </div>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
 
-      <div className="flex-1 overflow-y-auto px-6 py-7">
-        <div className="max-w-[840px] mx-auto space-y-6">
-          {displayedMessages.length === 0 ? (
-            <div className="pt-10 text-center space-y-4">
-              <h2 className="text-[24px] font-semibold text-[var(--text)]">
-                Talk to your team and AI agents in one thread
-              </h2>
-              <p className="text-[15px] text-[var(--muted)] max-w-[560px] mx-auto">
-                Click <strong>Invite</strong> above to bring a friend or teammate into this room. Tag <code className="font-mono">@planner</code>, <code className="font-mono">@coder</code>, or <code className="font-mono">@reviewer</code> anytime.
-              </p>
-            </div>
-          ) : (
-            displayedMessages.map((m) => {
-              const isMe = m.senderType === 'user' && m.senderName === currentName;
-              return (
-                <div
-                  key={m.id}
-                  className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
-                >
-                  {m.senderType === 'user' ? (
-                    <div className="max-w-[82%] space-y-1">
-                      <div className={`text-[12.5px] font-mono text-[var(--muted)] ${isMe ? 'text-right' : 'text-left'}`}>
-                        {m.senderName}
-                      </div>
-                      <div
-                        className={`rounded-2xl px-5 py-3.5 text-[16px] font-medium whitespace-pre-wrap ${
-                          isMe
-                            ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                            : 'bg-[var(--surface)] border border-[var(--border-strong)] text-[var(--text)]'
-                        }`}
-                      >
-                        {m.content}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="w-full space-y-2">
-                      <div className="flex items-center gap-2.5 text-[13px] font-mono">
-                        <span className="px-2.5 py-0.5 rounded-md bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text)] font-semibold">
-                          @{m.senderName}
+              {/* Group Message Visibility Picker */}
+              {!isDmRoom ? (
+                <div ref={audienceRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setAudienceOpen((v) => !v)}
+                    className={`h-8 px-2.5 rounded-lg border text-[12.5px] flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      audienceMode !== 'everyone'
+                        ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)] font-medium'
+                        : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+                    }`}
+                  >
+                    {audienceMode === 'hide' ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : audienceMode === 'only' ? (
+                      <Lock className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                    <span>{audienceButtonLabel}</span>
+                  </button>
+
+                  {audienceOpen ? (
+                    <div className="absolute right-0 bottom-10 z-30 w-[264px] max-w-[calc(100vw-2rem)] rounded-xl bg-[var(--surface)] border border-[var(--border-strong)] p-3 shadow-lg space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[12.5px] font-semibold text-[var(--text)]">
+                          Message visibility
                         </span>
+                        <button
+                          type="button"
+                          onClick={() => setAudienceOpen(false)}
+                          className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
                       </div>
-                      <div className="pl-1">
-                        <MarkdownText content={m.content} />
+
+                      <div className="grid grid-cols-3 gap-1">
+                        {(
+                          [
+                            { id: 'everyone', label: 'Everyone' },
+                            { id: 'only', label: 'Only' },
+                            { id: 'hide', label: 'Hide from' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setAudienceMode(opt.id);
+                              if (opt.id === 'everyone') setAudienceUsers([]);
+                            }}
+                            className={`h-7 rounded-md text-[12px] font-medium cursor-pointer transition-colors ${
+                              audienceMode === opt.id
+                                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                                : 'bg-[var(--surface-2)] text-[var(--muted)] hover:text-[var(--text)]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
                       </div>
+
+                      {audienceMode !== 'everyone' ? (
+                        otherParticipants.length === 0 ? (
+                          <div className="text-[12px] text-[var(--muted)] py-1">
+                            No other people in this room yet
+                          </div>
+                        ) : (
+                          <div className="max-h-36 overflow-y-auto space-y-1 pt-1 border-t border-[var(--border)]">
+                            {otherParticipants.map((p) => (
+                              <label
+                                key={p.name}
+                                className="flex items-center gap-2 py-1 text-[13px] text-[var(--text)] cursor-pointer select-none"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={audienceUsers.includes(p.name)}
+                                  onChange={() => toggleAudienceUser(p.name)}
+                                />
+                                <span className="truncate">{p.name}</span>
+                              </label>
+                            ))}
+                          </div>
+                        )
+                      ) : (
+                        <div className="text-[12px] text-[var(--muted)]">
+                          Everyone in #{activeRoomTitle} will see this message
+                        </div>
+                      )}
                     </div>
-                  )}
+                  ) : null}
                 </div>
-              );
-            })
-          )}
-
-          {sending ? <ThinkingIndicator label="Agents collaborating" /> : null}
-
-          {error ? (
-            <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">
-              {error}
+              ) : null}
             </div>
-          ) : null}
 
-          <div ref={bottomRef} />
-        </div>
-      </div>
-
-      <form onSubmit={handleSend} className="px-6 py-4 border-t border-[var(--border)] bg-[var(--surface)] shrink-0">
-        <div className="max-w-[840px] mx-auto space-y-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            {AGENT_TAGS.map((tag) => (
+            {/* Row 2: Input + Send */}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                placeholder={
+                  !selectedTarget
+                    ? 'Select @Planner, @Coder, @Reviewer, or Team Only above first'
+                    : isDmRoom
+                      ? `Message ${activeRoomTitle}...`
+                      : selectedTarget === 'none'
+                        ? `Message #${activeRoomTitle} (no AI reply)...`
+                        : `Ask @${selectedTarget[0].toUpperCase()}${selectedTarget.slice(1)} in #${activeRoomTitle}...`
+                }
+                className="flex-1 h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
               <button
-                key={tag}
-                type="button"
-                onClick={() => setInput((prev) => (prev ? `${prev} ${tag} ` : `${tag} `))}
-                className="px-3 py-1 rounded-full bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-mono text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                type="submit"
+                disabled={sending || !input.trim() || !selectedTarget}
+                className="h-11 w-11 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-35 flex items-center justify-center shrink-0 cursor-pointer transition-opacity"
+                aria-label="Send message"
               >
-                {tag}
+                <ArrowUp className="w-5 h-5" strokeWidth={2} />
               </button>
-            ))}
+            </div>
           </div>
-          <div className="flex items-center gap-2.5">
-            <input
-              type="text"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="Message the room or tag @planner, @coder, @reviewer..."
-              className="flex-1 h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-            />
-            <button
-              type="submit"
-              disabled={sending || !input.trim()}
-              className="h-12 w-12 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer"
-              aria-label="Send to agent room"
-            >
-              <ArrowUp className="w-5 h-5" strokeWidth={2} />
-            </button>
-          </div>
-        </div>
-      </form>
+        </form>
+      </div>
     </div>
   );
 }

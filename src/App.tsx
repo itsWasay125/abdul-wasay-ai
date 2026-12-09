@@ -65,6 +65,7 @@ const WorkflowsView = lazy(() =>
 );
 import type {
   AgentRoomMessage,
+  AgentRoomSummary,
   BootstrapResponse,
   ChatImage,
   ChatMessage,
@@ -76,6 +77,7 @@ import type {
   PublicEmailConfig,
   PublicLlmProvider,
   RoomInvite,
+  RoomParticipant,
 } from './types';
 
 type ViewId = 'chat' | 'agents' | 'email' | 'files' | 'workflows' | 'models';
@@ -240,11 +242,14 @@ export function App() {
   });
   const [emailLogs, setEmailLogs] = useState<EmailLog[]>([]);
   const [agentRoom, setAgentRoom] = useState<AgentRoomMessage[]>([]);
+  const [agentRooms, setAgentRooms] = useState<AgentRoomSummary[]>([]);
+  const [roomMembers, setRoomMembers] = useState<RoomParticipant[]>([]);
   const [invites, setInvites] = useState<RoomInvite[]>([]);
 
   // Guest invite mode (?invite=<token>) — isolates guests strictly to the shared Agent Room
-  const inviteTokenFromUrl =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') : null;
+  const [inviteTokenFromUrl, setInviteTokenFromUrl] = useState<string | null>(() =>
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') : null,
+  );
   const [guestNameDraft, setGuestNameDraft] = useState('');
   const [guestJoinedName, setGuestJoinedName] = useState<string | null>(null);
   const [guestInviteValid, setGuestInviteValid] = useState<boolean | null>(
@@ -320,17 +325,43 @@ export function App() {
     if (res.emailConfig) setEmailConfig(res.emailConfig);
     if (res.emailLogs) setEmailLogs(res.emailLogs);
     if (res.agentRoom) setAgentRoom(res.agentRoom);
+    if (res.agentRooms) setAgentRooms(res.agentRooms);
+    if (res.roomMembers) setRoomMembers(res.roomMembers);
     if (res.invites) setInvites(res.invites);
   }, []);
 
+  const toggleTheme = useCallback(() => {
+    setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const handleDirectLoginSuccess = useCallback(
+    async (token: string, _role: 'owner' | 'member', _userName: string) => {
+      setOwnerToken(token);
+      if (typeof window !== 'undefined' && window.location.search.includes('invite=')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      await loadBootstrap();
+      setInviteTokenFromUrl(null);
+      setGuestJoinedName(null);
+      setOwnerAuthed(true);
+      setView('agents');
+    },
+    [loadBootstrap],
+  );
+
   useEffect(() => {
     if (inviteTokenFromUrl) {
-      apiRequest<{ ok: boolean; agentRoom: AgentRoomMessage[] }>(
-        `/api/invites/verify/${encodeURIComponent(inviteTokenFromUrl)}`,
-      )
+      apiRequest<{
+        ok: boolean;
+        agentRoom: AgentRoomMessage[];
+        agentRooms?: AgentRoomSummary[];
+        roomMembers?: RoomParticipant[];
+      }>(`/api/invites/verify/${encodeURIComponent(inviteTokenFromUrl)}`, { skipAuth: true })
         .then((res) => {
           setGuestInviteValid(true);
           setAgentRoom(res.agentRoom);
+          if (res.agentRooms) setAgentRooms(res.agentRooms);
+          if (res.roomMembers) setRoomMembers(res.roomMembers);
         })
         .catch(() => setGuestInviteValid(false))
         .finally(() => setLoading(false));
@@ -843,7 +874,18 @@ export function App() {
             }}
             className="max-w-[420px] w-full bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-8 space-y-5"
           >
-            <img src={logoSrc} alt="AW AI" className="h-14 rounded-xl border border-[var(--border)]" />
+            <div className="flex items-center justify-between gap-2">
+              <img src={logoSrc} alt="AW AI" className="h-14 rounded-xl border border-[var(--border)]" />
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="h-9 px-3 rounded-lg bg-[var(--surface-2)] border border-[var(--border)] text-[13px] font-medium text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+                aria-label="Toggle theme"
+              >
+                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                <span>{theme === 'dark' ? 'Light' : 'Dark'}</span>
+              </button>
+            </div>
             <div>
               <h1 className="text-[24px] font-semibold">Join Abdul Wasay’s AI Agent Room</h1>
               <p className="text-[15px] text-[var(--muted)] mt-1">
@@ -865,6 +907,18 @@ export function App() {
             >
               Join Agent Room
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (typeof window !== 'undefined' && window.location.search.includes('invite=')) {
+                  window.history.replaceState({}, '', window.location.pathname);
+                }
+                setInviteTokenFromUrl(null);
+              }}
+              className="w-full text-[13.5px] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer text-center"
+            >
+              Have a member or owner password? Sign in directly
+            </button>
           </form>
         </div>
       );
@@ -875,9 +929,14 @@ export function App() {
         <Suspense fallback={<div className="p-8 text-[15px] text-[var(--muted)]">Loading...</div>}>
           <AgentRoomView
             messages={agentRoom}
+            initialRooms={agentRooms}
+            initialParticipants={roomMembers}
             docCount={documents.length}
+            theme={theme}
+            onToggleTheme={toggleTheme}
             guestMode={{ token: inviteTokenFromUrl, name: guestJoinedName }}
             onMessagesChange={setAgentRoom}
+            onDirectLoginSuccess={handleDirectLoginSuccess}
           />
         </Suspense>
       </div>
@@ -1232,28 +1291,43 @@ export function App() {
             <Menu className="w-5 h-5" />
           </button>
           <img src={logoSrc} alt="AW AI" className="h-8 w-auto rounded-lg" />
-          <button
-            type="button"
-            onClick={() => {
-              setActiveSessionId(null);
-              setView('chat');
-            }}
-            aria-label="New chat"
-            className="h-9 w-9 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label="Toggle theme"
+              className="h-9 w-9 rounded-xl bg-[var(--surface-2)] border border-[var(--border)] flex items-center justify-center cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSessionId(null);
+                setView('chat');
+              }}
+              aria-label="New chat"
+              className="h-9 w-9 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] flex items-center justify-center cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
         </div>
         <Suspense fallback={<div className="p-8 text-[15px] text-[var(--muted)]">Loading...</div>}>
           {view === 'agents' ? (
             <AgentRoomView
               messages={agentRoom}
+              initialRooms={agentRooms}
+              initialParticipants={roomMembers}
               docCount={documents.length}
               invites={invites}
               isOwner={isOwner}
               currentUserName={authUserName}
+              theme={theme}
+              onToggleTheme={toggleTheme}
               onMessagesChange={setAgentRoom}
               onInvitesChange={setInvites}
+              onDirectLoginSuccess={handleDirectLoginSuccess}
             />
           ) : null}
 
