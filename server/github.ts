@@ -435,16 +435,23 @@ export async function pushRepoFiles(
     | { path: string; mode: '100644'; type: 'blob'; sha: string }
   > = [];
 
-  for (const f of remainingFiles) {
-    if (f.encoding === 'base64') {
-      const blob = await ghFetch<{ sha: string }>(token, `${base}/git/blobs`, {
-        method: 'POST',
-        body: JSON.stringify({ content: f.content, encoding: 'base64' }),
-      });
-      treeEntries.push({ path: f.path, mode: '100644', type: 'blob', sha: blob.sha });
-    } else {
-      treeEntries.push({ path: f.path, mode: '100644', type: 'blob', content: f.content });
-    }
+  // Upload base64 blobs in parallel batches of 5 to stay well under Vercel serverless timeouts
+  const BLOB_CONCURRENCY = 5;
+  for (let i = 0; i < remainingFiles.length; i += BLOB_CONCURRENCY) {
+    const batch = remainingFiles.slice(i, i + BLOB_CONCURRENCY);
+    const resolved = await Promise.all(
+      batch.map(async (f) => {
+        if (f.encoding === 'base64') {
+          const blob = await ghFetch<{ sha: string }>(token, `${base}/git/blobs`, {
+            method: 'POST',
+            body: JSON.stringify({ content: f.content, encoding: 'base64' }),
+          });
+          return { path: f.path, mode: '100644' as const, type: 'blob' as const, sha: blob.sha };
+        }
+        return { path: f.path, mode: '100644' as const, type: 'blob' as const, content: f.content };
+      }),
+    );
+    treeEntries.push(...resolved);
   }
 
   const newTree = await ghFetch<{ sha: string }>(token, `${base}/git/trees`, {
@@ -491,7 +498,7 @@ export async function commitRepoFile(
     sha?: string;
   },
 ) {
-  const cleanPath = params.path.replace(/^\/+|\/+$/g, '');
+  const cleanPath = sanitizeRepoFilePath(params.path);
   const encodedPath = cleanPath.split('/').map(encodeURIComponent).join('/');
   const res = await ghFetch<{ content: { path: string; sha: string }; commit: { sha: string; html_url: string } }>(
     token,

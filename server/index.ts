@@ -208,7 +208,9 @@ app.get('/api/bootstrap', (_req, res) => {
       : [],
     documents: store.state.documents,
     personas: store.state.personas,
-    workflows: store.state.workflows,
+    workflows: isOwner
+      ? store.state.workflows
+      : store.state.workflows.map((w) => ({ ...w, webhookUrl: '' })),
     providers: isOwner ? store.state.providers.map(toPublicProvider) : [],
     emailConfig: isOwner ? toPublicEmailConfig(store.state.emailConfig) : null,
     emailLogs: isOwner ? store.state.emailLogs : [],
@@ -609,16 +611,23 @@ app.post('/api/workflows/:id/run', async (req, res) => {
     try {
       const controller = new AbortController();
       const t = setTimeout(() => controller.abort(), 5000);
+      const hookLower = wf.webhookUrl.toLowerCase();
+      const summaryText = `**${wf.name}**\n${result.answer}`.slice(0, 1900);
+      const webhookPayload = hookLower.includes('discord.com/api/webhooks') || hookLower.includes('discordapp.com/api/webhooks')
+        ? { content: summaryText }
+        : hookLower.includes('hooks.slack.com')
+          ? { text: summaryText }
+          : {
+              workflow: wf.name,
+              input,
+              output: result.answer,
+              provider: result.providerUsed,
+            };
       const r = await fetch(wf.webhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          workflow: wf.name,
-          input,
-          output: result.answer,
-          provider: result.providerUsed,
-        }),
+        body: JSON.stringify(webhookPayload),
       });
       clearTimeout(t);
       webhookStatus = r.ok ? `Webhook delivered (HTTP ${r.status})` : `Webhook HTTP ${r.status}`;
@@ -639,7 +648,7 @@ app.post('/api/workflows/:id/run', async (req, res) => {
 
   const isOwner = (res.locals.role as AuthRole) === 'owner';
   res.json({
-    workflow: updatedWf,
+    workflow: isOwner ? updatedWf : { ...updatedWf, webhookUrl: '' },
     output: result.answer,
     providerUsed: isOwner ? result.providerUsed : 'Abdul Wasay AI',
     modelUsed: isOwner ? result.modelUsed : undefined,

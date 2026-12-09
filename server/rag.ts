@@ -157,8 +157,9 @@ export function retrieveChunks(
       if (titleLower.includes(term)) score += 0.6;
     }
 
-    // Ignore weak/noisy keyword coincidences (e.g. matching a single common word)
-    if (score >= 1.4) scored.push({ chunk: chunks[i], rawScore: score });
+    // Adaptive threshold: BM25 IDF shrinks on tiny corpora (1-5 chunks), so scale cleanly with chunk count
+    const minScore = n <= 2 ? 0.45 : n <= 5 ? 0.85 : 1.4;
+    if (score >= minScore) scored.push({ chunk: chunks[i], rawScore: score });
   }
 
   scored.sort((a, bItem) => bItem.rawScore - a.rawScore);

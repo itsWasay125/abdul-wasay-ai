@@ -533,6 +533,8 @@ export function App() {
         } catch (err) {
           setError(err instanceof Error ? err.message : 'Failed to read image');
         }
+      } else if (file.size > 3_200_000) {
+        setError(`"${file.name}" exceeds the 3.2 MB upload limit on Vercel.`);
       } else if (file.name.toLowerCase().endsWith('.pdf')) {
         setUploadingFile(true);
         try {

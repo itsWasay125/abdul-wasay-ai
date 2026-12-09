@@ -19,6 +19,7 @@ export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: F
 
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<RetrievalHit[]>([]);
+  const [hasSearched, setHasSearched] = useState(false);
   const [searching, setSearching] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -28,6 +29,12 @@ export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: F
     if (!file) return;
     setError(null);
     setNotice(null);
+
+    if (file.size > 3_200_000) {
+      setError('File is too large (max 3.2 MB per upload on Vercel). Split or compress the file first.');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
 
     if (file.name.toLowerCase().endsWith('.pdf')) {
       setSaving(true);
@@ -49,12 +56,12 @@ export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: F
         });
         onDocumentsChange([res.document, ...documents]);
         setTitle('');
-        if (fileInputRef.current) fileInputRef.current.value = '';
         setNotice(`Parsed PDF "${res.document.title}" into ${res.document.chunkCount} searchable RAG chunks`);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'PDF upload failed');
       } finally {
         setSaving(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
       }
       return;
     }
@@ -119,6 +126,7 @@ export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: F
         body: JSON.stringify({ query: query.trim() }),
       });
       setHits(res.hits);
+      setHasSearched(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Search failed');
     } finally {
@@ -244,7 +252,9 @@ export function FilesRagView({ documents, isOwner = true, onDocumentsChange }: F
           <div className="flex-1 space-y-3 overflow-y-auto max-h-[340px]">
             {hits.length === 0 ? (
               <div className="text-[15px] text-[var(--muted)] py-12 text-center border border-dashed border-[var(--border-strong)] rounded-xl">
-                Run a search above to inspect matched chunks & scores
+                {hasSearched
+                  ? 'No matching chunks found for that query — try different keywords'
+                  : 'Run a search above to inspect matched chunks & scores'}
               </div>
             ) : (
               hits.map((hit) => (

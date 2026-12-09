@@ -119,6 +119,7 @@ function readFileAsBase64(file: File): Promise<string> {
 
 export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHubViewProps) {
   const [tokenInput, setTokenInput] = useState('');
+  const [showPersonalConnect, setShowPersonalConnect] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [repos, setRepos] = useState<GithubRepo[]>([]);
   const [loadingRepos, setLoadingRepos] = useState(false);
@@ -332,6 +333,7 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
       });
       onAccountChange(res.account);
       setTokenInput('');
+      setShowPersonalConnect(false);
       setNotice(`Connected GitHub as @${res.account.login}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Connection failed');
@@ -819,9 +821,42 @@ export function GitHubView({ account, onAccountChange, onDocumentAdded }: GitHub
               <Unplug className="w-3.5 h-3.5" />
               <span>{disconnecting ? 'Disconnecting...' : 'Disconnect'}</span>
             </button>
-          ) : null}
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowPersonalConnect((v) => !v)}
+              className="h-9 px-3 rounded-xl bg-[var(--surface)] border border-[var(--border)] text-[13.5px] text-[var(--muted)] hover:text-[var(--text)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Use my GitHub</span>
+            </button>
+          )}
         </div>
       </div>
+
+      {account.shared && showPersonalConnect ? (
+        <form
+          onSubmit={handleConnect}
+          className="bg-[var(--surface)] border border-[var(--border-strong)] rounded-2xl p-4 flex flex-wrap items-center gap-2.5"
+        >
+          <input
+            type="password"
+            required
+            aria-label="Personal GitHub Token"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="Paste your own GitHub token (ghp_... or github_pat_...)"
+            className="flex-1 min-w-[240px] h-10 px-3.5 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] font-mono text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+          />
+          <button
+            type="submit"
+            disabled={connecting || !tokenInput.trim()}
+            className="h-10 px-4 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[14px] font-medium disabled:opacity-40 cursor-pointer"
+          >
+            {connecting ? 'Connecting...' : 'Connect my account'}
+          </button>
+        </form>
+      ) : null}
 
       {error ? (
         <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-4 py-2.5">

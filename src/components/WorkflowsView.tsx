@@ -126,7 +126,11 @@ export function WorkflowsView({ workflows, isOwner = true, onWorkflowsChange }: 
             return (
               <div
                 key={wf.id}
-                onClick={() => setSelectedId(wf.id)}
+                onClick={() => {
+                  setSelectedId(wf.id);
+                  setResult(null);
+                  setError(null);
+                }}
                 className={`p-5 rounded-2xl border transition-colors cursor-pointer bg-[var(--surface)] ${
                   active ? 'border-[var(--accent)]' : 'border-[var(--border)] hover:border-[var(--border-strong)]'
                 }`}

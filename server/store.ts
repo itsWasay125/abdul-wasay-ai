@@ -218,6 +218,7 @@ export class Store {
   private kvToken: string;
   private kvKey = 'aw_ai_state_v1';
   private writeQueue: Promise<void> = Promise.resolve();
+  private lastCloudSyncAt = 0;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -325,6 +326,7 @@ export class Store {
       const parsed = JSON.parse(data.result) as Partial<AppState>;
       this.applyParsedState(parsed);
       this.hydrateFromEnv();
+      this.lastCloudSyncAt = Date.now();
     } catch {
       // Keep current local state if Redis is momentarily unreachable
     }
@@ -336,7 +338,10 @@ export class Store {
     const run = this.writeQueue
       .catch(() => {})
       .then(async () => {
-        await this.syncFromCloudRaw();
+        // Avoid redundant immediate re-download if middleware already synced within the last 1.5s
+        if (Date.now() - this.lastCloudSyncAt > 1500) {
+          await this.syncFromCloudRaw();
+        }
         result = await mutator();
         this.saveLocal();
         if (this.hasCloudDb) {
