@@ -250,8 +250,20 @@ export function App() {
   const [inviteTokenFromUrl, setInviteTokenFromUrl] = useState<string | null>(() =>
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') : null,
   );
-  const [guestNameDraft, setGuestNameDraft] = useState('');
-  const [guestJoinedName, setGuestJoinedName] = useState<string | null>(null);
+  const [guestNameDraft, setGuestNameDraft] = useState(() => {
+    try {
+      return localStorage.getItem('aw_ai_guest_name') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [guestJoinedName, setGuestJoinedName] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('aw_ai_guest_name') || null;
+    } catch {
+      return null;
+    }
+  });
   const [guestInviteValid, setGuestInviteValid] = useState<boolean | null>(
     inviteTokenFromUrl ? null : false,
   );
@@ -870,7 +882,15 @@ export function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (guestNameDraft.trim()) setGuestJoinedName(guestNameDraft.trim());
+              const clean = guestNameDraft.trim();
+              if (clean) {
+                try {
+                  localStorage.setItem('aw_ai_guest_name', clean);
+                } catch {
+                  // ignore
+                }
+                setGuestJoinedName(clean);
+              }
             }}
             className="max-w-[420px] w-full bg-[var(--surface)] border border-[var(--border)] rounded-2xl p-8 space-y-5"
           >

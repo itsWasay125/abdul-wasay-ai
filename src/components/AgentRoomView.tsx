@@ -130,6 +130,45 @@ function showDesktopNotification(title: string, body: string): void {
   }
 }
 
+function loadSavedRoomSnapshot(userKey: string): {
+  rooms: AgentRoomSummary[];
+  messagesByRoom: Record<string, AgentRoomMessage[]>;
+} {
+  try {
+    const raw = localStorage.getItem(`aw_ai_agent_rooms_${userKey}`);
+    if (!raw) return { rooms: [], messagesByRoom: {} };
+    const parsed = JSON.parse(raw) as {
+      rooms?: AgentRoomSummary[];
+      messagesByRoom?: Record<string, AgentRoomMessage[]>;
+    };
+    return {
+      rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
+      messagesByRoom: parsed.messagesByRoom && typeof parsed.messagesByRoom === 'object' ? parsed.messagesByRoom : {},
+    };
+  } catch {
+    return { rooms: [], messagesByRoom: {} };
+  }
+}
+
+function saveRoomSnapshot(
+  userKey: string,
+  rooms: AgentRoomSummary[],
+  cache: Map<string, AgentRoomMessage[]>,
+): void {
+  try {
+    const messagesByRoom: Record<string, AgentRoomMessage[]> = {};
+    for (const [id, list] of cache.entries()) {
+      messagesByRoom[id] = list.slice(-150);
+    }
+    localStorage.setItem(
+      `aw_ai_agent_rooms_${userKey}`,
+      JSON.stringify({ rooms: rooms.slice(0, 40), messagesByRoom }),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function AgentRoomView({
   messages,
   initialRooms = [],
@@ -149,26 +188,32 @@ export function AgentRoomView({
     ? guestMode.name
     : currentUserName || (isOwner ? 'Abdul Wasay' : 'Member');
   const guestToken = guestMode?.token;
+  const userStorageKey = normName(currentName) || 'guest';
+  const savedSnapshot = useMemo(() => loadSavedRoomSnapshot(userStorageKey), [userStorageKey]);
 
   const [rooms, setRooms] = useState<AgentRoomSummary[]>(() =>
     initialRooms.length > 0
       ? initialRooms
-      : [
-          {
-            id: DEFAULT_ROOM_ID,
-            name: 'General',
-            type: 'group',
-            createdBy: 'Abdul Wasay',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            participantCount: 1,
-            messageCount: messages.length,
-          },
-        ],
+      : savedSnapshot.rooms.length > 0
+        ? savedSnapshot.rooms
+        : [
+            {
+              id: DEFAULT_ROOM_ID,
+              name: 'General',
+              type: 'group',
+              createdBy: 'Abdul Wasay',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              participantCount: 1,
+              messageCount: messages.length,
+            },
+          ],
   );
   const [participants, setParticipants] = useState<RoomParticipant[]>(initialParticipants);
   const [activeRoomId, setActiveRoomId] = useState<string>(DEFAULT_ROOM_ID);
-  const [roomMessages, setRoomMessages] = useState<AgentRoomMessage[]>(messages);
+  const [roomMessages, setRoomMessages] = useState<AgentRoomMessage[]>(() =>
+    messages.length > 0 ? messages : (savedSnapshot.messagesByRoom[DEFAULT_ROOM_ID] ?? []),
+  );
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
@@ -215,7 +260,10 @@ export function AgentRoomView({
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const audienceRef = useRef<HTMLDivElement | null>(null);
   const roomCacheRef = useRef<Map<string, AgentRoomMessage[]>>(
-    new Map([[DEFAULT_ROOM_ID, messages]]),
+    new Map([
+      ...Object.entries(savedSnapshot.messagesByRoom),
+      ...(messages.length > 0 ? [[DEFAULT_ROOM_ID, messages] as [string, AgentRoomMessage[]]] : []),
+    ]),
   );
   const sendingRef = useRef(false);
   sendingRef.current = sending;
@@ -350,6 +398,7 @@ export function AgentRoomView({
         knownIdsReadyRef.current = true;
         roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
         roomCacheRef.current.set(res.roomId, res.messages);
+        saveRoomSnapshot(userStorageKey, res.rooms, roomCacheRef.current);
         if (res.roomId !== activeRoomId) {
           setActiveRoomId(res.roomId);
         }
@@ -433,6 +482,7 @@ export function AgentRoomView({
           setRooms(res.rooms);
           setParticipants(res.participants);
           roomCacheRef.current.set(res.roomId, res.messages);
+          saveRoomSnapshot(userStorageKey, res.rooms, roomCacheRef.current);
           if (res.roomId !== activeRoomId) {
             setActiveRoomId(res.roomId);
             setRoomMessages(res.messages);
@@ -525,6 +575,7 @@ export function AgentRoomView({
       knownIdsReadyRef.current = true;
       roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
       roomCacheRef.current.set(res.roomId, res.messages);
+      saveRoomSnapshot(userStorageKey, res.rooms, roomCacheRef.current);
       setRoomMessages(res.messages);
       setRooms(res.rooms);
       setParticipants(res.participants);
@@ -1397,6 +1448,9 @@ export function AgentRoomView({
                           <span className="px-2 py-0.5 rounded-md bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text)] font-medium">
                             @{m.senderName}
                           </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[11px] font-mono text-[var(--muted)]">
+                            AI
+                          </span>
                           <span className="text-[11.5px] text-[var(--muted)] tabular-nums">
                             {formatTime(m.createdAt)}
                           </span>
@@ -1446,26 +1500,35 @@ export function AgentRoomView({
             {/* Row 1: Required Single Target Tab + Group Audience Picker */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[12px] text-[var(--muted)] mr-1">Reply from:</span>
+                <span className="text-[12px] text-[var(--muted)] mr-0.5">AI Agents:</span>
                 {TARGET_TABS.map((tab) => {
                   const active = selectedTarget === tab.id;
-                  const label = tab.id === 'none' && isDmRoom ? 'Direct Chat' : tab.label;
+                  const label =
+                    tab.id === 'none'
+                      ? isDmRoom
+                        ? 'Direct (No AI)'
+                        : 'Team Only (No AI)'
+                      : tab.label;
                   return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedTarget(tab.id);
-                        setError(null);
-                      }}
-                      className={`h-8 px-3 rounded-lg border text-[12.5px] font-mono transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent font-medium'
-                          : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
-                      }`}
-                    >
-                      {label}
-                    </button>
+                    <span key={tab.id} className="inline-flex items-center gap-1.5">
+                      {tab.id === 'none' ? (
+                        <span className="h-4 w-px bg-[var(--border-strong)] mx-0.5" aria-hidden="true" />
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTarget(tab.id);
+                          setError(null);
+                        }}
+                        className={`h-8 px-3 rounded-lg border text-[12.5px] font-mono transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent font-medium'
+                            : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    </span>
                   );
                 })}
               </div>
