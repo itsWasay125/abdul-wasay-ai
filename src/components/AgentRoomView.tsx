@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUp,
+  Bell,
+  BellOff,
   BookOpen,
   Check,
   Copy,
@@ -74,6 +76,59 @@ function messageSignature(list: AgentRoomMessage[]): string {
   return list.map((m) => m.id).join(',');
 }
 
+// Soft 2-tone notification chime via Web Audio API (zero external audio files)
+let sharedAudioCtx: AudioContext | null = null;
+function playNotificationChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume();
+    }
+    const now = sharedAudioCtx.currentTime;
+    const tones = [
+      { freq: 659.25, start: 0, dur: 0.11 }, // E5
+      { freq: 880, start: 0.09, dur: 0.16 }, // A5
+    ];
+    for (const t of tones) {
+      const osc = sharedAudioCtx.createOscillator();
+      const gain = sharedAudioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(t.freq, now + t.start);
+      gain.gain.setValueAtTime(0.0001, now + t.start);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + t.start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + t.start + t.dur);
+      osc.connect(gain);
+      gain.connect(sharedAudioCtx.destination);
+      osc.start(now + t.start);
+      osc.stop(now + t.start + t.dur + 0.02);
+    }
+  } catch {
+    // Ignore if browser blocks audio before first user gesture
+  }
+}
+
+function showDesktopNotification(title: string, body: string): void {
+  try {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+    const n = new Notification(title, {
+      body: body.length > 96 ? `${body.slice(0, 93).trim()}...` : body,
+      icon: '/aw-ai-logo-dark.svg',
+      silent: true, // We already play our own crisp Web Audio chime
+    });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  } catch {
+    // Ignore unsupported environments
+  }
+}
+
 export function AgentRoomView({
   messages,
   initialRooms = [],
@@ -114,6 +169,13 @@ export function AgentRoomView({
   const [activeRoomId, setActiveRoomId] = useState<string>(DEFAULT_ROOM_ID);
   const [roomMessages, setRoomMessages] = useState<AgentRoomMessage[]>(messages);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('aw_ai_room_sound') !== '0';
+    } catch {
+      return true;
+    }
+  });
 
   // Composer state
   const [input, setInput] = useState('');
@@ -158,6 +220,11 @@ export function AgentRoomView({
   sendingRef.current = sending;
   const sigRef = useRef(messageSignature(roomMessages));
   sigRef.current = messageSignature(roomMessages);
+  const soundEnabledRef = useRef(soundEnabled);
+  soundEnabledRef.current = soundEnabled;
+  const knownIdsRef = useRef<Set<string>>(new Set(messages.map((m) => m.id)));
+  const knownIdsReadyRef = useRef(false);
+  const roomCountsRef = useRef<Map<string, number>>(new Map());
   const onMessagesChangeRef = useRef(onMessagesChange);
   onMessagesChangeRef.current = onMessagesChange;
   const skipAuth = Boolean(guestToken);
@@ -192,6 +259,39 @@ export function AgentRoomView({
     }
     return activeRoom.name;
   }, [activeRoom, currentName]);
+
+  // Unlock Web Audio & request browser notification permission on first interaction when sound is ON
+  useEffect(() => {
+    function unlockAudio() {
+      try {
+        if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+          void sharedAudioCtx.resume();
+        }
+      } catch {
+        // ignore
+      }
+    }
+    window.addEventListener('pointerdown', unlockAudio, { once: true });
+    return () => window.removeEventListener('pointerdown', unlockAudio);
+  }, []);
+
+  function toggleSound() {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('aw_ai_room_sound', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      if (next) {
+        playNotificationChime();
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+          void Notification.requestPermission().catch(() => {});
+        }
+      }
+      return next;
+    });
+  }
 
   // Close audience popover on outside click or Escape
   useEffect(() => {
@@ -245,6 +345,9 @@ export function AgentRoomView({
     })
       .then((res) => {
         if (cancelled) return;
+        knownIdsRef.current = new Set(res.messages.map((m) => m.id));
+        knownIdsReadyRef.current = true;
+        roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
         roomCacheRef.current.set(res.roomId, res.messages);
         if (res.roomId !== activeRoomId) {
           setActiveRoomId(res.roomId);
@@ -262,14 +365,19 @@ export function AgentRoomView({
     };
   }, [activeRoomId, currentName, guestToken, skipAuth]);
 
-  // Live 2.5s sync (paused while sending or tab hidden; compares full ID signature to prevent lost messages)
+  // Live 2.5s sync (5s when tab is hidden so sound & desktop notifications still fire; compares full ID signature)
   useEffect(() => {
     const params = new URLSearchParams({ roomId: activeRoomId, userName: currentName });
     if (guestToken) params.set('invite', guestToken);
     const pollUrl = `/api/agent-room?${params.toString()}`;
+    let hiddenTick = 0;
 
     const id = setInterval(() => {
-      if (document.hidden || sendingRef.current) return;
+      if (sendingRef.current) return;
+      if (document.hidden) {
+        hiddenTick += 1;
+        if (hiddenTick % 2 !== 0) return;
+      }
       apiRequest<{
         roomId: string;
         messages: AgentRoomMessage[];
@@ -278,6 +386,49 @@ export function AgentRoomView({
       }>(pollUrl, { skipAuth })
         .then((res) => {
           if (sendingRef.current) return;
+
+          // Detect incoming messages in current room OR other rooms/DMs
+          let shouldNotify = false;
+          let notifyTitle = 'AI Agent Room';
+          let notifyBody = 'New message';
+
+          if (knownIdsReadyRef.current) {
+            const incoming = res.messages.filter(
+              (m) =>
+                !knownIdsRef.current.has(m.id) &&
+                normName(m.senderName) !== normName(currentName),
+            );
+            if (incoming.length > 0) {
+              const latest = incoming[incoming.length - 1];
+              shouldNotify = true;
+              notifyTitle = latest.senderType === 'agent' ? `@${latest.senderName}` : latest.senderName;
+              notifyBody = latest.content;
+            } else {
+              // Check if another room / DM received a new message
+              for (const r of res.rooms) {
+                if (r.id === res.roomId) continue;
+                const prevCount = roomCountsRef.current.get(r.id);
+                if (prevCount !== undefined && r.messageCount > prevCount) {
+                  shouldNotify = true;
+                  notifyTitle = r.type === 'dm' ? `New DM · ${r.name}` : `#${r.name}`;
+                  notifyBody = 'New message received';
+                  break;
+                }
+              }
+            }
+          }
+
+          knownIdsRef.current = new Set(res.messages.map((m) => m.id));
+          knownIdsReadyRef.current = true;
+          roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
+
+          if (shouldNotify && soundEnabledRef.current) {
+            playNotificationChime();
+            if (document.hidden) {
+              showDesktopNotification(notifyTitle, notifyBody);
+            }
+          }
+
           setRooms(res.rooms);
           setParticipants(res.participants);
           roomCacheRef.current.set(res.roomId, res.messages);
@@ -369,6 +520,9 @@ export function AgentRoomView({
         }),
       });
       setPendingMsg(null);
+      knownIdsRef.current = new Set(res.messages.map((m) => m.id));
+      knownIdsReadyRef.current = true;
+      roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
       roomCacheRef.current.set(res.roomId, res.messages);
       setRoomMessages(res.messages);
       setRooms(res.rooms);
@@ -866,6 +1020,21 @@ export function AgentRoomView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleSound}
+              title={soundEnabled ? 'Mute message notifications' : 'Unmute message notifications'}
+              className={`h-9 px-3 rounded-lg border text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                soundEnabled
+                  ? 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--text)] hover:opacity-90'
+                  : 'bg-transparent border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+              }`}
+              aria-label={soundEnabled ? 'Mute notifications' : 'Enable notifications'}
+            >
+              {soundEnabled ? <Bell className="w-4 h-4" /> : <BellOff className="w-4 h-4" />}
+              <span className="hidden sm:inline">{soundEnabled ? 'Sound On' : 'Muted'}</span>
+            </button>
+
             <button
               type="button"
               onClick={onToggleTheme}
