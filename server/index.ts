@@ -37,6 +37,7 @@ import {
 } from './github.js';
 import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
 import { getKarachiNamazSchedule } from './namaz.js';
+import { ensureVapidKeys, sendWebPushBatch } from './push.js';
 import { buildDocumentChunks, retrieveChunks } from './rag.js';
 import { DEFAULT_ROOM_ID, Store } from './store.js';
 import type { AgentRoom, AgentRoomMessage, ChatImage, ChatMessage, ChatSession, EmailLog, KnowledgeDocument, LlmProvider, Persona, PersonalWorkflow, RoomInvite, RoomParticipant } from './types.js';
@@ -133,6 +134,111 @@ app.get('/api/namaz/karachi', async (_req, res) => {
   res.json(schedule);
 });
 
+async function dispatchWebPush(
+  filterFn: (sub: { userName: string; role: 'owner' | 'member' | 'guest' }) => boolean,
+  payload: { title: string; body: string; url?: string; tag?: string; image?: string; requireInteraction?: boolean },
+): Promise<number> {
+  const subs = (store.state.pushSubscriptions ?? []).filter(filterFn);
+  if (subs.length === 0) return 0;
+  const { keys, created } = ensureVapidKeys(store.state.vapidKeys);
+  if (created) {
+    await store.mutateAndSave(() => {
+      store.state.vapidKeys = keys;
+    });
+  }
+  const { sent, expiredEndpoints } = await sendWebPushBatch(keys, subs, payload);
+  if (expiredEndpoints.length > 0) {
+    const expiredSet = new Set(expiredEndpoints);
+    await store.mutateAndSave(() => {
+      store.state.pushSubscriptions = (store.state.pushSubscriptions ?? []).filter(
+        (s) => !expiredSet.has(s.endpoint),
+      );
+    });
+  }
+  return sent;
+}
+
+app.get('/api/push/public-key', async (_req, res) => {
+  await store.syncFromCloud();
+  const { keys, created } = ensureVapidKeys(store.state.vapidKeys);
+  if (created) {
+    await store.mutateAndSave(() => {
+      store.state.vapidKeys = keys;
+    });
+  }
+  res.json({ publicKey: keys.publicKey });
+});
+
+app.post('/api/push/subscribe', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  const sub = req.body?.subscription;
+  const endpoint = typeof sub?.endpoint === 'string' ? sub.endpoint.trim() : '';
+  const p256dh = typeof sub?.keys?.p256dh === 'string' ? sub.keys.p256dh.trim() : '';
+  const auth = typeof sub?.keys?.auth === 'string' ? sub.keys.auth.trim() : '';
+  if (!endpoint || !p256dh || !auth) {
+    res.status(400).json({ error: 'Invalid push subscription payload' });
+    return;
+  }
+  const userName =
+    actor?.name ||
+    String(req.body?.userName ?? '').trim().slice(0, 40) ||
+    'User';
+  const role: 'owner' | 'member' | 'guest' = actor?.role || 'member';
+
+  await store.mutateAndSave(() => {
+    const list = store.state.pushSubscriptions ?? [];
+    const next = list.filter((s) => s.endpoint !== endpoint);
+    next.unshift({
+      endpoint,
+      keys: { p256dh, auth },
+      userName,
+      role,
+      updatedAt: new Date().toISOString(),
+    });
+    store.state.pushSubscriptions = next.slice(0, 120);
+  });
+  res.json({ ok: true });
+});
+
+app.get('/api/namaz/cron', async (_req, res) => {
+  await store.syncFromCloud();
+  const schedule = await getKarachiNamazSchedule();
+  const [curH, curM] = schedule.currentKarachiTime.split(':').map(Number);
+  const curTotal = (curH || 0) * 60 + (curM || 0);
+  let triggered: string | null = null;
+  let pushed = 0;
+
+  for (const p of schedule.prayers) {
+    if (!p.autoCall) continue;
+    const [pH, pM] = p.namaz.split(':').map(Number);
+    const pTotal = (pH || 0) * 60 + (pM || 0);
+    const diff = curTotal - pTotal;
+    if (diff < 0 || diff > 5) continue;
+    const key = `${schedule.date}_${p.id}`;
+    if (store.state.namazCronSent?.[key]) continue;
+
+    await store.mutateAndSave(() => {
+      if (!store.state.namazCronSent) store.state.namazCronSent = {};
+      store.state.namazCronSent[key] = true;
+    });
+
+    pushed = await dispatchWebPush(
+      () => true,
+      {
+        title: `${p.name} Namaz Time (Karachi)`,
+        body: `${p.name} ki namaz ka time ho gaya hai — ${p.hadith.urdu}`,
+        url: '/',
+        tag: `namaz-${p.id}`,
+        requireInteraction: true,
+      },
+    );
+    triggered = p.id;
+    break;
+  }
+
+  res.json({ ok: true, karachiTime: schedule.currentKarachiTime, triggered, pushed });
+});
+
 // --- Role-Based Authentication (Owner = full admin; Member = chatbot only, keys & email hidden) ---
 app.get('/api/auth/status', (req, res) => {
   const info = getTokenInfo(extractBearerToken(req));
@@ -140,11 +246,23 @@ app.get('/api/auth/status', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
+  const mode = String(req.body?.mode ?? '').trim().toLowerCase();
   const password = String(req.body?.password ?? '');
   const rawName = String(req.body?.name ?? '').trim().slice(0, 32);
+
+  // Passwordless "Continue as User" (Member role: API keys, Email & Owner controls stay 100% hidden/blocked)
+  if (mode === 'user') {
+    if (!rawName) {
+      res.status(400).json({ error: 'Please enter your name to continue' });
+      return;
+    }
+    res.json({ token: createAuthToken('member', rawName), role: 'member', userName: rawName });
+    return;
+  }
+
   const role = verifyPassword(password);
   if (!role) {
-    res.status(401).json({ error: 'Incorrect password' });
+    res.status(401).json({ error: 'Incorrect owner password' });
     return;
   }
   const userName = role === 'owner' ? 'Abdul Wasay' : rawName || 'Member';
@@ -165,6 +283,9 @@ app.use('/api', (req, res, next) => {
   if (
     p === '/health' ||
     p === '/namaz/karachi' ||
+    p === '/namaz/cron' ||
+    p === '/push/public-key' ||
+    p === '/push/subscribe' ||
     p === '/auth/login' ||
     p === '/auth/status' ||
     p.startsWith('/invites/verify/') ||
@@ -1282,7 +1403,18 @@ app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
     };
   });
 
-  res.json({ ok: true, ...outcome });
+  const pushed = await dispatchWebPush(
+    (s) => normName(s.userName) !== normName(ownerName),
+    {
+      title: `Call Alert · ${ownerName}`,
+      body: hadith ? `${message} — ${hadith.urdu}` : message,
+      url: '/',
+      tag: outcome.broadcast.id,
+      requireInteraction: true,
+    },
+  );
+
+  res.json({ ok: true, ...outcome, pushed });
 });
 
 app.post('/api/agent-room/join', async (req, res) => {
@@ -1677,6 +1809,27 @@ app.post('/api/agent-room/message', async (req, res) => {
 
   const latestRoom = getOrEnsureRoom(savedRoomId);
   const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner, latestRoom);
+
+  // Send background Web Push to subscribed room members (even if their browser tab is closed)
+  void dispatchWebPush(
+    (sub) => {
+      if (normName(sub.userName) === normName(actor.name)) return false;
+      const subActor: RoomActor = {
+        name: sub.userName,
+        role: sub.role,
+        isOwner: sub.role === 'owner',
+      };
+      if (!canAccessRoom(latestRoom, subActor)) return false;
+      return canSeeMessage(userEntry, sub.userName);
+    },
+    {
+      title: `${actor.name} · ${latestRoom.type === 'dm' ? 'Direct Message' : `#${latestRoom.name}`}`,
+      body: message.length > 100 ? `${message.slice(0, 97).trim()}...` : message,
+      url: '/',
+      tag: `room-${latestRoom.id}`,
+    },
+  );
+
   res.json({
     userMessage: userEntry,
     replies: sanitizeMessagesForActor(newReplies, actor.name, actor.isOwner),

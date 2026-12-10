@@ -230,6 +230,7 @@ export function App() {
   const [ownerAuthed, setOwnerAuthed] = useState(false);
   const [authRole, setAuthRole] = useState<'owner' | 'member'>('owner');
   const [authUserName, setAuthUserName] = useState('Abdul Wasay');
+  const [loginTab, setLoginTab] = useState<'user' | 'owner'>('user');
   const [loginName, setLoginName] = useState('');
   const [ownerPass, setOwnerPass] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -420,15 +421,20 @@ export function App() {
 
   async function handleOwnerLogin(e: FormEvent) {
     e.preventDefault();
-    if (!ownerPass.trim()) return;
+    if (loginTab === 'user' && !loginName.trim()) return;
+    if (loginTab === 'owner' && !ownerPass.trim()) return;
     setSigningIn(true);
     setAuthError(null);
     try {
+      const payload =
+        loginTab === 'user'
+          ? { mode: 'user', name: loginName.trim() }
+          : { mode: 'owner', password: ownerPass };
       const res = await apiRequest<{ token: string; role: 'owner' | 'member'; userName: string }>(
         '/api/auth/login',
         {
           method: 'POST',
-          body: JSON.stringify({ password: ownerPass, name: loginName.trim() }),
+          body: JSON.stringify(payload),
         },
       );
       setOwnerToken(res.token);
@@ -1109,28 +1115,67 @@ export function App() {
             </button>
           </div>
           <div>
-            <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Sign In</h1>
+            <h1 className="text-[26px] font-semibold tracking-[-0.02em]">Abdul Wasay AI</h1>
             <p className="text-[15px] text-[var(--muted)] mt-1">
-              Enter your owner or member password to access Abdul Wasay AI.
+              {loginTab === 'user'
+                ? 'Enter your name to open chat, Agent Room, Namaz times & GitHub.'
+                : 'Enter your owner password to unlock API keys, email & admin controls.'}
             </p>
           </div>
+
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border)]">
+            <button
+              type="button"
+              onClick={() => {
+                setLoginTab('user');
+                setAuthError(null);
+              }}
+              className={`h-9 rounded-lg text-[14px] font-medium transition-colors cursor-pointer ${
+                loginTab === 'user'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                  : 'text-[var(--muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              Continue as User
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLoginTab('owner');
+                setAuthError(null);
+              }}
+              className={`h-9 rounded-lg text-[14px] font-medium transition-colors cursor-pointer ${
+                loginTab === 'owner'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                  : 'text-[var(--muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              Owner Login
+            </button>
+          </div>
+
           <div className="space-y-3">
-            <input
-              type="text"
-              value={loginName}
-              onChange={(e) => setLoginName(e.target.value)}
-              placeholder="Your name (members)"
-              className="w-full h-11 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-[15px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-            />
-            <input
-              type="password"
-              required
-              autoFocus
-              value={ownerPass}
-              onChange={(e) => setOwnerPass(e.target.value)}
-              placeholder="Access password"
-              className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-            />
+            {loginTab === 'user' ? (
+              <input
+                type="text"
+                required
+                autoFocus
+                value={loginName}
+                onChange={(e) => setLoginName(e.target.value)}
+                placeholder="Enter your name"
+                className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            ) : (
+              <input
+                type="password"
+                required
+                autoFocus
+                value={ownerPass}
+                onChange={(e) => setOwnerPass(e.target.value)}
+                placeholder="Owner password"
+                className="w-full h-12 px-4 rounded-xl bg-[var(--bg)] border border-[var(--border-strong)] text-[16px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+            )}
             {authError ? (
               <div className="text-[14px] text-red-400 bg-red-500/10 border border-red-500/25 rounded-xl px-3.5 py-2">
                 {authError}
@@ -1139,11 +1184,17 @@ export function App() {
           </div>
           <button
             type="submit"
-            disabled={signingIn || !ownerPass.trim()}
+            disabled={signingIn || (loginTab === 'user' ? !loginName.trim() : !ownerPass.trim())}
             className="w-full h-12 rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] text-[16px] font-semibold hover:opacity-90 disabled:opacity-40 flex items-center justify-center gap-2 cursor-pointer"
           >
-            <Lock className="w-4 h-4" />
-            <span>{signingIn ? 'Unlocking...' : 'Unlock Workspace'}</span>
+            {loginTab === 'owner' ? <Lock className="w-4 h-4" /> : null}
+            <span>
+              {signingIn
+                ? 'Entering...'
+                : loginTab === 'user'
+                  ? 'Enter Workspace'
+                  : 'Unlock Owner Workspace'}
+            </span>
           </button>
         </form>
       </div>

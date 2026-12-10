@@ -204,6 +204,22 @@ export interface RoomBroadcastCall {
   createdAt: string;
 }
 
+export interface VapidKeyPair {
+  publicKey: string;
+  privateKey: string;
+}
+
+export interface PushSubscriptionRecord {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  userName: string;
+  role: 'owner' | 'member' | 'guest';
+  updatedAt: string;
+}
+
 export interface AppState {
   documents: KnowledgeDocument[];
   chunks: DocumentChunk[];
@@ -219,4 +235,7 @@ export interface AppState {
   invites: RoomInvite[];
   githubAccounts?: Record<string, GithubAccount>;
   activeBroadcast?: RoomBroadcastCall | null;
+  vapidKeys?: VapidKeyPair | null;
+  pushSubscriptions?: PushSubscriptionRecord[];
+  namazCronSent?: Record<string, boolean>;
 }

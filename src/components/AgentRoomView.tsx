@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../api';
+import { isIosSafariNotStandalone, subscribeToWebPush } from '../push';
 import { EmojiPicker } from './EmojiPicker';
 import { MarkdownText } from './MarkdownText';
 import { ThinkingIndicator } from './ThinkingIndicator';
@@ -269,6 +270,8 @@ export function AgentRoomView({
       return true;
     }
   });
+  const [pushActive, setPushActive] = useState(false);
+  const [pushHint, setPushHint] = useState<string | null>(null);
   const [liveAlert, setLiveAlert] = useState<{
     id: string;
     title: string;
@@ -398,6 +401,30 @@ export function AgentRoomView({
       if (alertTimerRef.current) window.clearTimeout(alertTimerRef.current);
     };
   }, []);
+
+  // Auto-refresh push subscription if user already granted Notification permission
+  useEffect(() => {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      void subscribeToWebPush({ userName: currentName, inviteToken: guestToken, skipAuth }).then((r) => {
+        if (r.ok) setPushActive(true);
+      });
+    }
+  }, [currentName, guestToken, skipAuth]);
+
+  async function handleEnablePush() {
+    setPushHint(null);
+    const res = await subscribeToWebPush({
+      userName: currentName,
+      inviteToken: guestToken,
+      skipAuth,
+    });
+    if (res.ok) {
+      setPushActive(true);
+      playNotificationChime();
+    } else if (res.reason) {
+      setPushHint(res.reason);
+    }
+  }
 
   function toggleSound() {
     setSoundEnabled((prev) => {
@@ -1341,6 +1368,30 @@ export function AgentRoomView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => void handleEnablePush()}
+              title={
+                pushActive
+                  ? 'Background push alerts active (works even when tab is closed)'
+                  : isIosSafariNotStandalone()
+                    ? 'On iPhone: Add to Home Screen first, then enable Push'
+                    : 'Enable background push alerts for Windows, Mac, Android & iOS'
+              }
+              className={`h-9 px-3 rounded-lg border text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                pushActive
+                  ? 'bg-[var(--accent-soft)] border-[var(--border-strong)] text-[var(--text)]'
+                  : 'bg-[var(--surface-2)] border-[var(--border)] text-[var(--muted)] hover:text-[var(--text)]'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  pushActive ? 'bg-emerald-500' : 'bg-[var(--border-strong)]'
+                }`}
+              />
+              <span className="hidden sm:inline">{pushActive ? 'Push On' : 'Enable Push'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleSound}
               title={soundEnabled ? 'Mute message notifications' : 'Unmute message notifications'}
               className={`h-9 px-3 rounded-lg border text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
@@ -1654,6 +1705,20 @@ export function AgentRoomView({
                 </div>
               ) : null}
             </div>
+          </div>
+        ) : null}
+
+        {pushHint ? (
+          <div className="px-4 sm:px-6 py-2 border-b border-[var(--border)] bg-[var(--surface-2)]/70 flex items-center justify-between gap-2 text-[13px] text-[var(--muted)] shrink-0">
+            <span>{pushHint}</span>
+            <button
+              type="button"
+              onClick={() => setPushHint(null)}
+              className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              aria-label="Close push notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         ) : null}
 

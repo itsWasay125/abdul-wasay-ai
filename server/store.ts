@@ -208,6 +208,8 @@ function createInitialState(): AppState {
     roomMembers: [{ name: 'Abdul Wasay', role: 'owner', lastSeenAt: now }],
     invites: [],
     githubAccounts: {},
+    pushSubscriptions: [],
+    namazCronSent: {},
   };
 }
 
@@ -296,6 +298,9 @@ export class Store {
         parsed.githubAccounts && typeof parsed.githubAccounts === 'object'
           ? parsed.githubAccounts
           : {},
+      pushSubscriptions: Array.isArray(parsed.pushSubscriptions) ? parsed.pushSubscriptions : [],
+      namazCronSent:
+        parsed.namazCronSent && typeof parsed.namazCronSent === 'object' ? parsed.namazCronSent : {},
     };
   }
 
