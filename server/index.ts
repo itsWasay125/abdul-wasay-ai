@@ -227,7 +227,7 @@ app.get('/api/namaz/cron', async (_req, res) => {
       {
         title: `${p.name} Namaz Time (Karachi)`,
         body: `${p.name} ki namaz ka time ho gaya hai — ${p.hadith.urdu}`,
-        url: '/',
+        url: `/?namaz=${p.id}`,
         tag: `namaz-${p.id}`,
         requireInteraction: true,
       },
@@ -1358,6 +1358,7 @@ app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
   const requestedRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : DEFAULT_ROOM_ID;
   const ownerName = (res.locals.userName as string) || 'Abdul Wasay';
   const ownerActor: RoomActor = { name: ownerName, role: 'owner', isOwner: true };
+  const prayerId = typeof req.body?.prayerId === 'string' ? req.body.prayerId.trim().toLowerCase() : '';
   const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : undefined;
   const rawHadith = req.body?.hadith;
   const hadith =
@@ -1408,7 +1409,7 @@ app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
     {
       title: `Call Alert · ${ownerName}`,
       body: hadith ? `${message} — ${hadith.urdu}` : message,
-      url: '/',
+      url: prayerId ? `/?namaz=${encodeURIComponent(prayerId)}` : '/',
       tag: outcome.broadcast.id,
       requireInteraction: true,
     },

@@ -520,6 +520,33 @@ export function App() {
     }, 25_000);
   }, []);
 
+  // Deep-link from Namaz Push Notification (/?namaz=asr|maghrib|isha) -> open Namaz tab + Hadith Call modal
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const prayerParam = params.get('namaz')?.trim().toLowerCase();
+    if (!prayerParam) return;
+    params.delete('namaz');
+    const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}`;
+    window.history.replaceState({}, '', cleanUrl);
+    setView('namaz');
+    apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
+      .then((schedule) => {
+        const match = schedule.prayers.find((p) => p.id === prayerParam) ?? schedule.prayers[2];
+        if (match) {
+          setGlobalNamazCall({
+            id: `push_${Date.now()}_${match.id}`,
+            from: `${match.name} Namaz Time (Karachi)`,
+            message: `${match.name} ki namaz ka time ho gaya hai`,
+            imageUrl: match.imageUrl,
+            hadith: match.hadith,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher for everyone (Owner & Members)
   useEffect(() => {
     if (!ownerAuthed) return;

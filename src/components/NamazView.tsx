@@ -70,6 +70,7 @@ export function NamazView({ isOwner }: NamazViewProps) {
       const res = await apiRequest<{ pushed?: number }>('/api/agent-room/broadcast-call', {
         method: 'POST',
         body: JSON.stringify({
+          prayerId: prayer.id,
           message: `${prayer.name} ki namaz ka time ho gaya hai (${format12h(prayer.namaz)} Karachi)`,
           imageUrl: prayer.imageUrl,
           hadith: prayer.hadith,

@@ -42,8 +42,15 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const targetUrl = (event.notification.data && event.notification.data.url) || '/';
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clients) => {
       for (const client of clients) {
+        if ('navigate' in client && targetUrl !== '/') {
+          try {
+            await client.navigate(targetUrl);
+          } catch {
+            // ignore navigation errors on cross-origin
+          }
+        }
         if ('focus' in client) {
           return client.focus();
         }
