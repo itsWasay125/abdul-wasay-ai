@@ -514,9 +514,9 @@ export function App() {
     }, 25_000);
   }, []);
 
-  // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher when user is in any workspace tab
+  // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher for Members (never rings Owner)
   useEffect(() => {
-    if (!ownerAuthed) return;
+    if (!ownerAuthed || isOwner) return;
     let schedule: KarachiNamazResponse | null = null;
     apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
       .then((res) => {
@@ -555,7 +555,7 @@ export function App() {
       window.clearInterval(id);
       if (namazRingRef.current) window.clearInterval(namazRingRef.current);
     };
-  }, [ownerAuthed, view, triggerGlobalNamazCall]);
+  }, [ownerAuthed, isOwner, view, triggerGlobalNamazCall]);
 
   useEffect(() => {
     return () => {
@@ -1514,7 +1514,7 @@ export function App() {
 
           {view === 'namaz' ? (
             <div className="flex-1 overflow-y-auto">
-              <NamazView isOwner={isOwner} onTriggerTestCall={triggerGlobalNamazCall} />
+              <NamazView isOwner={isOwner} />
             </div>
           ) : null}
 
