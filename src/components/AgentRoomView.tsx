@@ -457,9 +457,8 @@ export function AgentRoomView({
     };
   }, []);
 
-  // Automatic Karachi Namaz-time (Asr, Maghrib, Isha) call alert for non-owner users (Members & Guests)
+  // Automatic Karachi Namaz-time (Asr, Maghrib, Isha) call alert for everyone (Owner, Members & Guests)
   useEffect(() => {
-    if (isOwner) return;
     let schedule: KarachiNamazResponse | null = null;
     apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
       .then((res) => {

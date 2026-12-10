@@ -514,9 +514,9 @@ export function App() {
     }, 25_000);
   }, []);
 
-  // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher for Members (never rings Owner)
+  // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher for everyone (Owner & Members)
   useEffect(() => {
-    if (!ownerAuthed || isOwner) return;
+    if (!ownerAuthed) return;
     let schedule: KarachiNamazResponse | null = null;
     apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
       .then((res) => {
