@@ -193,6 +193,14 @@ export interface RoomBroadcastCall {
   id: string;
   from: string;
   message: string;
+  imageUrl?: string;
+  hadith?: {
+    arabic: string;
+    english: string;
+    urdu: string;
+    reference: string;
+    sourceUrl: string;
+  };
   createdAt: string;
 }
 

@@ -154,10 +154,41 @@ export interface RoomInvite {
   acceptedAt?: string;
 }
 
+export interface HadithEntry {
+  arabic: string;
+  english: string;
+  urdu: string;
+  reference: string;
+  sourceUrl: string;
+}
+
+export interface PrayerScheduleItem {
+  id: 'fajr' | 'dhuhr' | 'asr' | 'maghrib' | 'isha';
+  name: string;
+  azaan: string;
+  namaz: string;
+  offsetMinutes: number;
+  autoCall: boolean;
+  imageUrl: string;
+  hadith: HadithEntry;
+}
+
+export interface KarachiNamazResponse {
+  city: string;
+  timezone: string;
+  date: string;
+  hijriDate: string;
+  currentKarachiTime: string;
+  prayers: PrayerScheduleItem[];
+  dailyHadith: HadithEntry;
+}
+
 export interface RoomBroadcastCall {
   id: string;
   from: string;
   message: string;
+  imageUrl?: string;
+  hadith?: HadithEntry;
   createdAt: string;
 }
 

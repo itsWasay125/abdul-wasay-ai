@@ -16,6 +16,7 @@ import {
   Check,
   ChevronDown,
   CircleUserRound,
+  Clock,
   Code2,
   Copy,
   Cpu,
@@ -35,6 +36,8 @@ import {
   Moon,
   Palette,
   Paperclip,
+  PhoneCall,
+  PhoneOff,
   Plus,
   Rocket,
   Sun,
@@ -64,6 +67,9 @@ const GitHubView = lazy(() =>
 const ModelsView = lazy(() =>
   import('./components/ModelsView').then((m) => ({ default: m.ModelsView })),
 );
+const NamazView = lazy(() =>
+  import('./components/NamazView').then((m) => ({ default: m.NamazView })),
+);
 const WorkflowsView = lazy(() =>
   import('./components/WorkflowsView').then((m) => ({ default: m.WorkflowsView })),
 );
@@ -75,17 +81,20 @@ import type {
   ChatMessage,
   ChatSession,
   EmailLog,
+  KarachiNamazResponse,
   KnowledgeDocument,
   Persona,
   PersonalWorkflow,
+  PrayerScheduleItem,
   PublicEmailConfig,
   PublicGithubAccount,
   PublicLlmProvider,
+  RoomBroadcastCall,
   RoomInvite,
   RoomParticipant,
 } from './types';
 
-type ViewId = 'chat' | 'agents' | 'github' | 'email' | 'files' | 'workflows' | 'models';
+type ViewId = 'chat' | 'agents' | 'namaz' | 'github' | 'email' | 'files' | 'workflows' | 'models';
 type ThemeMode = 'dark' | 'light';
 
 // Minimal Web SpeechRecognition type for voice input without extra dependencies
@@ -256,6 +265,8 @@ export function App() {
     name: '',
     avatarUrl: '',
   });
+  const [globalNamazCall, setGlobalNamazCall] = useState<RoomBroadcastCall | null>(null);
+  const namazRingRef = useRef<number | null>(null);
 
   // Guest invite mode (?invite=<token>) — isolates guests strictly to the shared Agent Room
   const [inviteTokenFromUrl, setInviteTokenFromUrl] = useState<string | null>(() =>
@@ -446,6 +457,105 @@ export function App() {
     setActiveSessionId(null);
     setView('chat');
   }
+
+  const stopGlobalNamazCall = useCallback(() => {
+    if (namazRingRef.current) {
+      window.clearInterval(namazRingRef.current);
+      namazRingRef.current = null;
+    }
+    setGlobalNamazCall(null);
+  }, []);
+
+  const triggerGlobalNamazCall = useCallback((prayer: PrayerScheduleItem) => {
+    setGlobalNamazCall({
+      id: `namaz_${Date.now()}_${prayer.id}`,
+      from: `${prayer.name} Namaz Time (Karachi)`,
+      message: `${prayer.name} ki namaz ka time ho gaya hai`,
+      imageUrl: prayer.imageUrl,
+      hadith: prayer.hadith,
+      createdAt: new Date().toISOString(),
+    });
+    const ringOnce = () => {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const now = ctx.currentTime;
+        for (const start of [0, 0.45]) {
+          for (const freq of [440, 480]) {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + start);
+            gain.gain.setValueAtTime(0.0001, now + start);
+            gain.gain.exponentialRampToValueAtTime(0.11, now + start + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + start + 0.35);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + start);
+            osc.stop(now + start + 0.37);
+          }
+        }
+        window.setTimeout(() => void ctx.close().catch(() => {}), 1000);
+      } catch {
+        // ignore audio block
+      }
+    };
+    ringOnce();
+    if (namazRingRef.current) window.clearInterval(namazRingRef.current);
+    namazRingRef.current = window.setInterval(ringOnce, 2200);
+    window.setTimeout(() => {
+      if (namazRingRef.current) {
+        window.clearInterval(namazRingRef.current);
+        namazRingRef.current = null;
+      }
+    }, 25_000);
+  }, []);
+
+  // Global Karachi Asr/Maghrib/Isha Namaz Auto-Call watcher when user is in any workspace tab
+  useEffect(() => {
+    if (!ownerAuthed) return;
+    let schedule: KarachiNamazResponse | null = null;
+    apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
+      .then((res) => {
+        schedule = res;
+      })
+      .catch(() => {});
+
+    const id = window.setInterval(() => {
+      if (!schedule || view === 'agents') return; // AgentRoomView handles its own call modal
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Karachi',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date());
+      const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+      const todayKey = `${get('year')}-${get('month')}-${get('day')}`;
+      const nowHHMM = `${get('hour')}:${get('minute')}`;
+
+      for (const p of schedule.prayers) {
+        if (!p.autoCall || p.namaz !== nowHHMM) continue;
+        const key = `aw_ai_rang_namaz_${todayKey}_${p.id}`;
+        try {
+          if (localStorage.getItem(key) === '1') continue;
+          localStorage.setItem(key, '1');
+        } catch {
+          // ignore
+        }
+        triggerGlobalNamazCall(p);
+      }
+    }, 20_000);
+    return () => {
+      window.clearInterval(id);
+      if (namazRingRef.current) window.clearInterval(namazRingRef.current);
+    };
+  }, [ownerAuthed, view, triggerGlobalNamazCall]);
 
   useEffect(() => {
     return () => {
@@ -1237,6 +1347,22 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setView('namaz')}
+            className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
+              view === 'namaz'
+                ? 'bg-[var(--surface-2)] text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-2)]/60 hover:text-[var(--text)]'
+            }`}
+          >
+            <span className="flex items-center gap-3">
+              <Clock className="w-[18px] h-[18px]" strokeWidth={1.75} />
+              <span>Namaz & Hadith</span>
+            </span>
+            <span className="text-[12px] font-mono text-emerald-500">KHI</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setView('github')}
             className={`w-full h-11 px-3.5 rounded-xl flex items-center justify-between text-[15px] font-medium transition-colors cursor-pointer ${
               view === 'github'
@@ -1384,6 +1510,12 @@ export function App() {
               onInvitesChange={setInvites}
               onDirectLoginSuccess={handleDirectLoginSuccess}
             />
+          ) : null}
+
+          {view === 'namaz' ? (
+            <div className="flex-1 overflow-y-auto">
+              <NamazView isOwner={isOwner} onTriggerTestCall={triggerGlobalNamazCall} />
+            </div>
           ) : null}
 
           {view === 'github' ? (
@@ -1638,6 +1770,77 @@ export function App() {
           )
         ) : null}
       </main>
+
+      {/* Global Karachi Namaz Auto-Call Modal */}
+      {globalNamazCall ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-[440px] rounded-2xl bg-[var(--surface)] border border-[var(--border-strong)] overflow-hidden shadow-2xl">
+            {globalNamazCall.imageUrl ? (
+              <div className="relative h-36 bg-[#0b1915]">
+                <img
+                  src={globalNamazCall.imageUrl}
+                  alt={globalNamazCall.from}
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex items-end p-4">
+                  <div className="flex items-center gap-2 text-white">
+                    <PhoneCall className="w-4 h-4 text-emerald-400" />
+                    <span className="text-[12px] font-mono uppercase tracking-wide text-emerald-300">
+                      Namaz Call Alert
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+            <div className="p-6 text-center space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-[20px] font-semibold text-[var(--text)]">
+                  {globalNamazCall.from}
+                </h2>
+                <p className="text-[15.5px] text-[var(--text)] bg-[var(--surface-2)] border border-[var(--border)] rounded-xl px-4 py-2.5 mt-2">
+                  {globalNamazCall.message}
+                </p>
+              </div>
+              {globalNamazCall.hadith ? (
+                <div className="text-left rounded-xl bg-[var(--bg)] border border-[var(--border)] p-4 space-y-2">
+                  <p dir="rtl" className="text-[17px] leading-relaxed text-[var(--text)] text-right font-medium">
+                    {globalNamazCall.hadith.arabic}
+                  </p>
+                  <p className="text-[13.5px] text-[var(--text)] leading-relaxed">
+                    “{globalNamazCall.hadith.english}”
+                  </p>
+                  <p className="text-[13px] text-[var(--muted)] leading-relaxed">
+                    {globalNamazCall.hadith.urdu}
+                  </p>
+                  <div className="flex items-center justify-between pt-1 text-[11.5px] font-mono text-[var(--muted)]">
+                    <span>{globalNamazCall.hadith.reference}</span>
+                    <a
+                      href={globalNamazCall.hadith.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline text-[var(--text)]"
+                    >
+                      Islam360
+                    </a>
+                  </div>
+                </div>
+              ) : null}
+              <button
+                type="button"
+                onClick={stopGlobalNamazCall}
+                className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[15px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <PhoneOff className="w-4 h-4" />
+                <span>Got it · Stop Ringing</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

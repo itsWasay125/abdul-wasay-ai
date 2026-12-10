@@ -36,6 +36,7 @@ import {
   verifyGithubToken,
 } from './github.js';
 import { generateWithFailover, testProviderConnection, toPublicProvider, type ProviderErrorEvent } from './llm.js';
+import { getKarachiNamazSchedule } from './namaz.js';
 import { buildDocumentChunks, retrieveChunks } from './rag.js';
 import { DEFAULT_ROOM_ID, Store } from './store.js';
 import type { AgentRoom, AgentRoomMessage, ChatImage, ChatMessage, ChatSession, EmailLog, KnowledgeDocument, LlmProvider, Persona, PersonalWorkflow, RoomInvite, RoomParticipant } from './types.js';
@@ -127,6 +128,11 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, app: 'Abdul Wasay AI' });
 });
 
+app.get('/api/namaz/karachi', async (_req, res) => {
+  const schedule = await getKarachiNamazSchedule();
+  res.json(schedule);
+});
+
 // --- Role-Based Authentication (Owner = full admin; Member = chatbot only, keys & email hidden) ---
 app.get('/api/auth/status', (req, res) => {
   const info = getTokenInfo(extractBearerToken(req));
@@ -158,6 +164,7 @@ app.use('/api', (req, res, next) => {
   const p = req.path;
   if (
     p === '/health' ||
+    p === '/namaz/karachi' ||
     p === '/auth/login' ||
     p === '/auth/status' ||
     p.startsWith('/invites/verify/') ||
@@ -1230,6 +1237,18 @@ app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
   const requestedRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : DEFAULT_ROOM_ID;
   const ownerName = (res.locals.userName as string) || 'Abdul Wasay';
   const ownerActor: RoomActor = { name: ownerName, role: 'owner', isOwner: true };
+  const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : undefined;
+  const rawHadith = req.body?.hadith;
+  const hadith =
+    rawHadith && typeof rawHadith === 'object'
+      ? {
+          arabic: String(rawHadith.arabic ?? '').slice(0, 300),
+          english: String(rawHadith.english ?? '').slice(0, 400),
+          urdu: String(rawHadith.urdu ?? '').slice(0, 400),
+          reference: String(rawHadith.reference ?? '').slice(0, 120),
+          sourceUrl: String(rawHadith.sourceUrl ?? 'https://theislam360.com/').slice(0, 200),
+        }
+      : undefined;
 
   const outcome = await store.mutateAndSave(() => {
     const now = new Date().toISOString();
@@ -1237,6 +1256,8 @@ app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
       id: `call_${crypto.randomBytes(5).toString('hex')}`,
       from: ownerName,
       message,
+      imageUrl,
+      hadith,
       createdAt: now,
     };
     store.state.activeBroadcast = broadcast;

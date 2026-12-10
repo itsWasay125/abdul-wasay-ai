@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 320" width="800" height="320">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0b1915"/>
+      <stop offset="55%" stop-color="#132a23"/>
+      <stop offset="100%" stop-color="#1b3a30"/>
+    </linearGradient>
+    <radialGradient id="moonGlow" cx="78%" cy="26%" r="28%">
+      <stop offset="0%" stop-color="#e8d5a3" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#e8d5a3" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="800" height="320" fill="url(#sky)"/>
+  <rect width="800" height="320" fill="url(#moonGlow)"/>
+  <!-- Subtle stars -->
+  <g fill="#f3e7c4" opacity="0.55">
+    <circle cx="95" cy="54" r="1.5"/>
+    <circle cx="180" cy="88" r="1.2"/>
+    <circle cx="270" cy="42" r="1.8"/>
+    <circle cx="365" cy="72" r="1.1"/>
+    <circle cx="485" cy="48" r="1.5"/>
+    <circle cx="560" cy="95" r="1.2"/>
+    <circle cx="715" cy="64" r="1.4"/>
+    <circle cx="135" cy="130" r="1"/>
+  </g>
+  <!-- Crescent Moon -->
+  <path d="M640 52 A32 32 0 1 0 668 96 A25 25 0 1 1 640 52 Z" fill="#e8d5a3"/>
+  <!-- Mosque Silhouette -->
+  <g fill="#091310">
+    <!-- Left minaret -->
+    <rect x="135" y="132" width="18" height="188"/>
+    <polygon points="144,98 131,132 157,132"/>
+    <rect x="131" y="156" width="26" height="6" rx="2"/>
+    <!-- Right minaret -->
+    <rect x="647" y="132" width="18" height="188"/>
+    <polygon points="656,98 643,132 669,132"/>
+    <rect x="643" y="156" width="26" height="6" rx="2"/>
+    <!-- Side domes -->
+    <path d="M210 232 Q255 162 300 232 Z"/>
+    <path d="M500 232 Q545 162 590 232 Z"/>
+    <!-- Main central dome -->
+    <path d="M295 232 Q400 102 505 232 Z"/>
+    <rect x="398" y="106" width="4" height="22"/>
+    <circle cx="400" cy="104" r="5" fill="#e8d5a3"/>
+    <!-- Base structure -->
+    <rect x="120" y="232" width="560" height="88"/>
+  </g>
+  <!-- Warm arched windows -->
+  <g fill="#e8d5a3" opacity="0.28">
+    <path d="M384 295 L384 266 Q400 250 416 266 L416 295 Z"/>
+    <path d="M332 295 L332 272 Q344 260 356 272 L356 295 Z"/>
+    <path d="M444 295 L444 272 Q456 260 468 272 L468 295 Z"/>
+    <path d="M244 295 L244 274 Q255 264 266 274 L266 295 Z"/>
+    <path d="M534 295 L534 274 Q545 264 556 274 L556 295 Z"/>
+  </g>
+  <!-- Subtle gold horizon accent -->
+  <rect x="0" y="314" width="800" height="6" fill="#e8d5a3" opacity="0.35"/>
+</svg>

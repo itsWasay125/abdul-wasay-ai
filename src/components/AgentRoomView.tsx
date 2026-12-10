@@ -33,6 +33,7 @@ import { ThinkingIndicator } from './ThinkingIndicator';
 import type {
   AgentRoomMessage,
   AgentRoomSummary,
+  KarachiNamazResponse,
   RoomBroadcastCall,
   RoomInvite,
   RoomParticipant,
@@ -454,6 +455,53 @@ export function AgentRoomView({
       if (ringIntervalRef.current) window.clearInterval(ringIntervalRef.current);
       if (ringAutoStopRef.current) window.clearTimeout(ringAutoStopRef.current);
     };
+  }, []);
+
+  // Automatic Karachi Namaz-time (Asr, Maghrib, Isha) call alert with artwork & Islam360 Hadith
+  useEffect(() => {
+    let schedule: KarachiNamazResponse | null = null;
+    apiRequest<KarachiNamazResponse>('/api/namaz/karachi', { skipAuth: true })
+      .then((res) => {
+        schedule = res;
+      })
+      .catch(() => {});
+
+    const checkId = window.setInterval(() => {
+      if (!schedule) return;
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Karachi',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).formatToParts(new Date());
+      const get = (t: string) => parts.find((p) => p.type === t)?.value || '00';
+      const todayKey = `${get('year')}-${get('month')}-${get('day')}`;
+      const nowHHMM = `${get('hour')}:${get('minute')}`;
+
+      for (const p of schedule.prayers) {
+        if (!p.autoCall || p.namaz !== nowHHMM) continue;
+        const callKey = `namaz_${todayKey}_${p.id}`;
+        try {
+          if (localStorage.getItem(`aw_ai_rang_${callKey}`) === '1') continue;
+          localStorage.setItem(`aw_ai_rang_${callKey}`, '1');
+        } catch {
+          // ignore
+        }
+        triggerIncomingCall({
+          id: callKey,
+          from: `${p.name} Namaz Time (Karachi)`,
+          message: `${p.name} ki namaz ka time ho gaya hai`,
+          imageUrl: p.imageUrl,
+          hadith: p.hadith,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }, 20_000);
+
+    return () => window.clearInterval(checkId);
   }, []);
 
   async function handleSendBroadcastRing(e: FormEvent) {
@@ -2021,36 +2069,87 @@ export function AgentRoomView({
         </form>
       </div>
 
-      {/* Incoming Owner Broadcast Call Modal (for all other users) */}
+      {/* Incoming Owner Broadcast / Automatic Namaz Call Modal */}
       {incomingCall ? (
         <div
           role="dialog"
           aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
         >
-          <div className="w-full max-w-[380px] rounded-2xl bg-[var(--surface)] border border-[var(--border-strong)] p-6 text-center space-y-5 shadow-2xl">
-            <div className="w-16 h-16 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-500 flex items-center justify-center mx-auto">
-              <PhoneCall className="w-7 h-7" />
-            </div>
-            <div className="space-y-1.5">
-              <div className="text-[12.5px] font-mono text-emerald-500 uppercase tracking-wide">
-                Incoming Call Alert
+          <div className="w-full max-w-[440px] rounded-2xl bg-[var(--surface)] border border-[var(--border-strong)] overflow-hidden shadow-2xl">
+            {incomingCall.imageUrl ? (
+              <div className="relative h-36 bg-[#0b1915]">
+                <img
+                  src={incomingCall.imageUrl}
+                  alt={incomingCall.from}
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent flex items-end p-4">
+                  <div className="flex items-center gap-2 text-white">
+                    <PhoneCall className="w-4 h-4 text-emerald-400" />
+                    <span className="text-[12px] font-mono uppercase tracking-wide text-emerald-300">
+                      Namaz Call Alert
+                    </span>
+                  </div>
+                </div>
               </div>
-              <h2 className="text-[20px] font-semibold text-[var(--text)]">
-                {incomingCall.from}
-              </h2>
-              <p className="text-[16px] text-[var(--text)] bg-[var(--surface-2)] border border-[var(--border)] rounded-xl px-4 py-3 mt-2">
-                {incomingCall.message}
-              </p>
+            ) : null}
+
+            <div className="p-6 text-center space-y-4">
+              {!incomingCall.imageUrl ? (
+                <div className="w-16 h-16 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-500 flex items-center justify-center mx-auto">
+                  <PhoneCall className="w-7 h-7" />
+                </div>
+              ) : null}
+
+              <div className="space-y-1">
+                {!incomingCall.imageUrl ? (
+                  <div className="text-[12px] font-mono text-emerald-500 uppercase tracking-wide">
+                    Incoming Call Alert
+                  </div>
+                ) : null}
+                <h2 className="text-[20px] font-semibold text-[var(--text)]">
+                  {incomingCall.from}
+                </h2>
+                <p className="text-[15.5px] text-[var(--text)] bg-[var(--surface-2)] border border-[var(--border)] rounded-xl px-4 py-2.5 mt-2">
+                  {incomingCall.message}
+                </p>
+              </div>
+
+              {incomingCall.hadith ? (
+                <div className="text-left rounded-xl bg-[var(--bg)] border border-[var(--border)] p-4 space-y-2">
+                  <p dir="rtl" className="text-[17px] leading-relaxed text-[var(--text)] text-right font-medium">
+                    {incomingCall.hadith.arabic}
+                  </p>
+                  <p className="text-[13.5px] text-[var(--text)] leading-relaxed">
+                    “{incomingCall.hadith.english}”
+                  </p>
+                  <p className="text-[13px] text-[var(--muted)] leading-relaxed">
+                    {incomingCall.hadith.urdu}
+                  </p>
+                  <div className="flex items-center justify-between pt-1 text-[11.5px] font-mono text-[var(--muted)]">
+                    <span>{incomingCall.hadith.reference}</span>
+                    <a
+                      href={incomingCall.hadith.sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline text-[var(--text)]"
+                    >
+                      Islam360
+                    </a>
+                  </div>
+                </div>
+              ) : null}
+
+              <button
+                type="button"
+                onClick={stopIncomingRing}
+                className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[15px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <PhoneOff className="w-4 h-4" />
+                <span>Got it · Stop Ringing</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={stopIncomingRing}
-              className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[15px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <PhoneOff className="w-4 h-4" />
-              <span>Got it · Stop Ringing</span>
-            </button>
           </div>
         </div>
       ) : null}
