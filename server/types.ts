@@ -143,6 +143,7 @@ export interface AgentRoomMessage {
   createdAt: string;
   visibleTo?: string[];
   hiddenFrom?: string[];
+  seenBy?: string[];
 }
 
 export interface RoomParticipant {

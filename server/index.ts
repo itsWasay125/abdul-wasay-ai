@@ -165,7 +165,8 @@ app.use('/api', (req, res, next) => {
     p === '/agent-room/message' ||
     p === '/agent-room/join' ||
     p === '/agent-room/rooms' ||
-    p.startsWith('/agent-room/rooms/')
+    p.startsWith('/agent-room/rooms/') ||
+    p.startsWith('/agent-room/messages/')
   ) {
     next();
     return;
@@ -1044,6 +1045,29 @@ function upsertParticipant(
   return { isFirstTime: true };
 }
 
+function markMessagesSeenBy(room: AgentRoom, actor: RoomActor): boolean {
+  const viewer = normName(actor.name);
+  if (!viewer || viewer === 'guest') return false;
+  let minCreatedAt: string | null = null;
+  if (room.shareHistory === false && !actor.isOwner) {
+    const part = room.participants.find((p) => normName(p.name) === viewer);
+    minCreatedAt = part?.joinedAt || new Date().toISOString();
+  }
+  let changed = false;
+  for (const m of room.messages) {
+    if (m.senderType === 'system') continue;
+    if (m.senderType === 'user' && normName(m.senderName) === viewer) continue;
+    if (!canSeeMessage(m, actor.name)) continue;
+    if (minCreatedAt && m.createdAt < minCreatedAt) continue;
+    const list = Array.isArray(m.seenBy) ? m.seenBy : [];
+    if (!list.some((u) => normName(u) === viewer)) {
+      m.seenBy = [...list, actor.name];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function mergeMessagesById(base: AgentRoomMessage[], incoming: AgentRoomMessage[]): AgentRoomMessage[] {
   const byId = new Map<string, AgentRoomMessage>();
   for (const m of base) byId.set(m.id, m);
@@ -1152,7 +1176,7 @@ app.get('/api/agent-room', async (req, res) => {
   const target = store.state.agentRooms.find((r) => r.id === requestedRoomId);
   const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
 
-  // Refresh presence timestamp for already-joined participants; persist every ~20s so Online status works across Vercel containers
+  const isActiveView = req.query.active !== '0';
   const meNorm = normName(actor.name);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1162,17 +1186,22 @@ app.get('/api/agent-room', async (req, res) => {
   const roomPart = room.participants.find((p) => normName(p.name) === meNorm);
   if (roomPart) roomPart.lastSeenAt = nowIso;
 
-  if (memberEntry && nowMs - prevSeenMs > 20_000) {
+  const needsSeenUpdate = isActiveView && markMessagesSeenBy(room, actor);
+  if ((memberEntry && nowMs - prevSeenMs > 20_000) || needsSeenUpdate) {
     await store.mutateAndSave(() => {
       const m = store.state.roomMembers.find((p) => normName(p.name) === meNorm);
       if (m) m.lastSeenAt = nowIso;
       const r = store.state.agentRooms.find((rm) => rm.id === room.id);
-      const rp = r?.participants.find((p) => normName(p.name) === meNorm);
-      if (rp) rp.lastSeenAt = nowIso;
+      if (r) {
+        const rp = r.participants.find((p) => normName(p.name) === meNorm);
+        if (rp) rp.lastSeenAt = nowIso;
+        if (isActiveView) markMessagesSeenBy(r, actor);
+      }
     });
   }
 
-  const visibleMessages = sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner, room);
+  const latestRoom = store.state.agentRooms.find((r) => r.id === room.id) ?? room;
+  const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner, latestRoom);
   res.json({
     roomId: room.id,
     messages: visibleMessages,
@@ -1211,6 +1240,8 @@ app.post('/api/agent-room/join', async (req, res) => {
       room.messages = mergeMessagesById(room.messages, [joinEntry]);
       room.updatedAt = now;
     }
+
+    markMessagesSeenBy(room, actor);
 
     return {
       roomId: room.id,
@@ -1581,6 +1612,42 @@ app.post('/api/agent-room/message', async (req, res) => {
     rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
     participants: store.state.roomMembers,
   });
+});
+
+app.delete('/api/agent-room/messages/:msgId', async (req, res) => {
+  const actor = resolveRoomActor(req);
+  if (!actor) {
+    res.status(401).json({ error: 'Sign-in or valid invite required' });
+    return;
+  }
+  const msgId = req.params.msgId;
+  const requestedRoomId = typeof req.query.roomId === 'string' ? req.query.roomId : DEFAULT_ROOM_ID;
+
+  const outcome = await store.mutateAndSave(() => {
+    const target = store.state.agentRooms.find((r) => r.id === requestedRoomId);
+    const room = target && canAccessRoom(target, actor) ? target : getOrEnsureRoom(DEFAULT_ROOM_ID);
+    const msg = room.messages.find((m) => m.id === msgId);
+    if (!msg) return { status: 404 as const, error: 'Message not found' };
+    const canDelete =
+      actor.isOwner ||
+      (msg.senderType === 'user' && normName(msg.senderName) === normName(actor.name));
+    if (!canDelete) return { status: 403 as const, error: 'You can only delete your own messages' };
+
+    room.messages = room.messages.filter((m) => m.id !== msgId);
+    room.updatedAt = new Date().toISOString();
+    return {
+      status: 200 as const,
+      roomId: room.id,
+      messages: sanitizeMessagesForActor(room.messages, actor.name, actor.isOwner, room),
+      rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
+    };
+  });
+
+  if (outcome.status !== 200) {
+    res.status(outcome.status).json({ error: outcome.error });
+    return;
+  }
+  res.json({ ok: true, roomId: outcome.roomId, messages: outcome.messages, rooms: outcome.rooms });
 });
 
 app.delete('/api/agent-room', async (req, res) => {

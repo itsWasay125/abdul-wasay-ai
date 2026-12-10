@@ -5,6 +5,7 @@ import {
   BellOff,
   BookOpen,
   Check,
+  CheckCheck,
   Copy,
   Eye,
   EyeOff,
@@ -75,7 +76,7 @@ function isRecentlyActive(lastSeenAt: string): boolean {
 
 function messageSignature(list: AgentRoomMessage[]): string {
   if (list.length === 0) return '';
-  return list.map((m) => m.id).join(',');
+  return list.map((m) => `${m.id}:${m.seenBy?.length ?? 0}`).join(',');
 }
 
 // Soft 2-tone notification chime via Web Audio API (zero external audio files)
@@ -223,6 +224,13 @@ export function AgentRoomView({
       return true;
     }
   });
+  const [liveAlert, setLiveAlert] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    roomId?: string;
+  } | null>(null);
+  const alertTimerRef = useRef<number | null>(null);
 
   // Composer state
   const [input, setInput] = useState('');
@@ -318,12 +326,23 @@ export function AgentRoomView({
         if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
           void sharedAudioCtx.resume();
         }
+        if (
+          soundEnabledRef.current &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'default'
+        ) {
+          void Notification.requestPermission().catch(() => {});
+        }
       } catch {
         // ignore
       }
     }
     window.addEventListener('pointerdown', unlockAudio, { once: true });
-    return () => window.removeEventListener('pointerdown', unlockAudio);
+    return () => {
+      window.removeEventListener('pointerdown', unlockAudio);
+      if (alertTimerRef.current) window.clearTimeout(alertTimerRef.current);
+    };
   }, []);
 
   function toggleSound() {
@@ -430,12 +449,13 @@ export function AgentRoomView({
         hiddenTick += 1;
         if (hiddenTick % 2 !== 0) return;
       }
+      const reqUrl = `${pollUrl}&active=${document.hidden ? '0' : '1'}`;
       apiRequest<{
         roomId: string;
         messages: AgentRoomMessage[];
         rooms: AgentRoomSummary[];
         participants: RoomParticipant[];
-      }>(pollUrl, { skipAuth })
+      }>(reqUrl, { skipAuth })
         .then((res) => {
           if (sendingRef.current) return;
 
@@ -443,6 +463,7 @@ export function AgentRoomView({
           let shouldNotify = false;
           let notifyTitle = 'AI Agent Room';
           let notifyBody = 'New message';
+          let notifyRoomId: string | undefined;
 
           if (knownIdsReadyRef.current) {
             const incoming = res.messages.filter(
@@ -455,6 +476,7 @@ export function AgentRoomView({
               shouldNotify = true;
               notifyTitle = latest.senderType === 'agent' ? `@${latest.senderName}` : latest.senderName;
               notifyBody = latest.content;
+              notifyRoomId = res.roomId;
             } else {
               // Check if another room / DM received a new message
               for (const r of res.rooms) {
@@ -464,6 +486,7 @@ export function AgentRoomView({
                   shouldNotify = true;
                   notifyTitle = r.type === 'dm' ? `New DM · ${r.name}` : `#${r.name}`;
                   notifyBody = 'New message received';
+                  notifyRoomId = r.id;
                   break;
                 }
               }
@@ -474,10 +497,21 @@ export function AgentRoomView({
           knownIdsReadyRef.current = true;
           roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
 
-          if (shouldNotify && soundEnabledRef.current) {
-            playNotificationChime();
-            if (document.hidden) {
-              showDesktopNotification(notifyTitle, notifyBody);
+          if (shouldNotify) {
+            setLiveAlert({
+              id: `alert-${Date.now()}`,
+              title: notifyTitle,
+              body: notifyBody.length > 90 ? `${notifyBody.slice(0, 87).trim()}...` : notifyBody,
+              roomId: notifyRoomId,
+            });
+            if (alertTimerRef.current) window.clearTimeout(alertTimerRef.current);
+            alertTimerRef.current = window.setTimeout(() => setLiveAlert(null), 4500);
+
+            if (soundEnabledRef.current) {
+              playNotificationChime();
+              if (document.hidden) {
+                showDesktopNotification(notifyTitle, notifyBody);
+              }
             }
           }
 
@@ -710,6 +744,33 @@ export function AgentRoomView({
   async function handleRevokeInvite(id: string) {
     await apiRequest(`/api/invites/${id}`, { method: 'DELETE' });
     onInvitesChange?.(invites.filter((i) => i.id !== id));
+  }
+
+  async function handleDeleteMessage(msgId: string) {
+    setError(null);
+    const params = new URLSearchParams({ roomId: activeRoomId, userName: currentName });
+    if (guestToken) params.set('invite', guestToken);
+    try {
+      const res = await apiRequest<{
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+      }>(`/api/agent-room/messages/${encodeURIComponent(msgId)}?${params.toString()}`, {
+        method: 'DELETE',
+        skipAuth,
+      });
+      knownIdsRef.current = new Set(res.messages.map((m) => m.id));
+      roomCountsRef.current = new Map(res.rooms.map((r) => [r.id, r.messageCount]));
+      roomCacheRef.current.set(res.roomId, res.messages);
+      saveRoomSnapshot(userStorageKey, res.rooms, roomCacheRef.current);
+      setRoomMessages(res.messages);
+      setRooms(res.rooms);
+      if (res.roomId === DEFAULT_ROOM_ID) {
+        onMessagesChange(res.messages);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete message');
+    }
   }
 
   async function handleToggleShareHistory() {
@@ -1371,6 +1432,35 @@ export function AgentRoomView({
           </div>
         ) : null}
 
+        {/* Live Incoming Message Alert Banner */}
+        {liveAlert ? (
+          <div className="px-4 sm:px-6 py-2.5 border-b border-[var(--border-strong)] bg-[var(--accent-soft)] flex items-center justify-between gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (liveAlert.roomId && liveAlert.roomId !== activeRoomId) {
+                  setActiveRoomId(liveAlert.roomId);
+                }
+                setLiveAlert(null);
+              }}
+              className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+            >
+              <Bell className="w-4 h-4 text-[var(--text)] shrink-0" />
+              <span className="text-[13.5px] text-[var(--text)] truncate">
+                <strong className="font-semibold">{liveAlert.title}:</strong> {liveAlert.body}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLiveAlert(null)}
+              aria-label="Dismiss alert"
+              className="p-1 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : null}
+
         {/* Message Thread */}
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
           <div className="max-w-[820px] mx-auto space-y-5">
@@ -1401,6 +1491,10 @@ export function AgentRoomView({
                 }
 
                 const isMe = m.senderType === 'user' && normName(m.senderName) === normName(currentName);
+                const canDeleteMsg = !m.id.startsWith('pending-') && (isOwner || isMe);
+                const seenList = (m.seenBy ?? []).filter(
+                  (u) => normName(u) !== normName(m.senderName),
+                );
                 const restrictedTo =
                   m.visibleTo && m.visibleTo.length > 0
                     ? m.visibleTo.filter((u) => normName(u) !== normName(m.senderName))
@@ -1410,7 +1504,7 @@ export function AgentRoomView({
                 return (
                   <div
                     key={m.id}
-                    className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+                    className={`group flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
                   >
                     {m.senderType === 'user' ? (
                       <div className="max-w-[84%] space-y-1">
@@ -1421,6 +1515,17 @@ export function AgentRoomView({
                         >
                           <span>{m.senderName}</span>
                           <span className="opacity-70 tabular-nums">{formatTime(m.createdAt)}</span>
+                          {canDeleteMsg ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMessage(m.id)}
+                              title="Delete message"
+                              aria-label="Delete message"
+                              className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 transition-opacity cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ) : null}
                         </div>
                         <div
                           className={`rounded-2xl px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap ${
@@ -1431,6 +1536,30 @@ export function AgentRoomView({
                         >
                           {m.content}
                         </div>
+                        {isMe && !m.id.startsWith('pending-') ? (
+                          <div className="flex items-center justify-end gap-1 text-[11.5px] text-[var(--muted)]">
+                            {seenList.length > 0 ? (
+                              <>
+                                <CheckCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                                <span className="truncate max-w-[260px]">
+                                  Seen by {seenList.join(', ')}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <Check className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                                <span>Sent</span>
+                              </>
+                            )}
+                          </div>
+                        ) : seenList.length > 0 ? (
+                          <div className="flex items-center justify-start gap-1 text-[11.5px] text-[var(--muted)]">
+                            <CheckCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                            <span className="truncate max-w-[260px]">
+                              Seen by {seenList.join(', ')}
+                            </span>
+                          </div>
+                        ) : null}
                         {restrictedTo.length > 0 ? (
                           <div
                             className={`flex items-center gap-1 text-[11.5px] text-[var(--muted)] ${
@@ -1464,6 +1593,17 @@ export function AgentRoomView({
                           <span className="text-[11.5px] text-[var(--muted)] tabular-nums">
                             {formatTime(m.createdAt)}
                           </span>
+                          {canDeleteMsg ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteMessage(m.id)}
+                              title="Delete message"
+                              aria-label="Delete message"
+                              className="opacity-0 group-hover:opacity-100 text-[var(--muted)] hover:text-red-400 transition-opacity cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          ) : null}
                           {restrictedTo.length > 0 ? (
                             <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)]">
                               <Lock className="w-3 h-3" />
