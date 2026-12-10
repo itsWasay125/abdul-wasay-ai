@@ -140,7 +140,7 @@ async function dispatchWebPush(
 ): Promise<number> {
   const subs = (store.state.pushSubscriptions ?? []).filter(filterFn);
   if (subs.length === 0) return 0;
-  const { keys, created } = ensureVapidKeys(store.state.vapidKeys);
+  const { keys, created } = await ensureVapidKeys(store.state.vapidKeys);
   if (created) {
     await store.mutateAndSave(() => {
       store.state.vapidKeys = keys;
@@ -160,7 +160,7 @@ async function dispatchWebPush(
 
 app.get('/api/push/public-key', async (_req, res) => {
   await store.syncFromCloud();
-  const { keys, created } = ensureVapidKeys(store.state.vapidKeys);
+  const { keys, created } = await ensureVapidKeys(store.state.vapidKeys);
   if (created) {
     await store.mutateAndSave(() => {
       store.state.vapidKeys = keys;

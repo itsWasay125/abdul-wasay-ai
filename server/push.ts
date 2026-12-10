@@ -1,11 +1,19 @@
-import { createRequire } from 'node:module';
 import type webPushType from 'web-push';
 import type { PushSubscriptionRecord, VapidKeyPair } from './types.js';
 
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof webPushType;
+let cachedWebPush: typeof webPushType | null = null;
 
-export function ensureVapidKeys(existing?: VapidKeyPair | null): { keys: VapidKeyPair; created: boolean } {
+// Lazy-load web-push via dynamic import so Vercel serverless never crashes at boot and static tracing includes it
+async function loadWebPush(): Promise<typeof webPushType> {
+  if (cachedWebPush) return cachedWebPush;
+  const mod = (await import('web-push')) as unknown as { default?: typeof webPushType } & typeof webPushType;
+  cachedWebPush = mod.default ?? mod;
+  return cachedWebPush;
+}
+
+export async function ensureVapidKeys(
+  existing?: VapidKeyPair | null,
+): Promise<{ keys: VapidKeyPair; created: boolean }> {
   const envPub = (process.env.VAPID_PUBLIC_KEY || '').trim();
   const envPriv = (process.env.VAPID_PRIVATE_KEY || '').trim();
   if (envPub && envPriv) {
@@ -14,6 +22,7 @@ export function ensureVapidKeys(existing?: VapidKeyPair | null): { keys: VapidKe
   if (existing?.publicKey && existing?.privateKey) {
     return { keys: existing, created: false };
   }
+  const webpush = await loadWebPush();
   const generated = webpush.generateVAPIDKeys();
   return {
     keys: { publicKey: generated.publicKey, privateKey: generated.privateKey },
@@ -35,6 +44,7 @@ export async function sendWebPushBatch(
 ): Promise<{ sent: number; expiredEndpoints: string[] }> {
   if (subscriptions.length === 0) return { sent: 0, expiredEndpoints: [] };
 
+  const webpush = await loadWebPush();
   webpush.setVapidDetails(
     'mailto:itswasay125@gmail.com',
     vapid.publicKey,
