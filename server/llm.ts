@@ -33,8 +33,117 @@ export function toPublicProvider(provider: LlmProvider): PublicLlmProvider {
   };
 }
 
-function buildSystemPrompt(baseSystemPrompt: string, hits: RetrievalHit[]): string {
-  if (hits.length === 0) return baseSystemPrompt;
+const WEATHER_INTENT_RE =
+  /\b(weather|mausam|mosam|temperature|temp|forecast|rain|barish|baarish|humidity|climate|garmi|sardi)\b/i;
+
+const WMO_CONDITIONS: Record<number, string> = {
+  0: 'Clear sky',
+  1: 'Mainly clear',
+  2: 'Partly cloudy',
+  3: 'Overcast',
+  45: 'Fog',
+  48: 'Depositing rime fog',
+  51: 'Light drizzle',
+  53: 'Moderate drizzle',
+  55: 'Dense drizzle',
+  61: 'Slight rain',
+  63: 'Moderate rain',
+  65: 'Heavy rain',
+  71: 'Light snow',
+  80: 'Rain showers',
+  95: 'Thunderstorm',
+};
+
+function extractCityForWeather(message: string): string {
+  const m1 = /\b(?:in|at|of|for)\s+([a-zA-Z][a-zA-Z\s-]{1,28}?)(?:\s+(?:today|now|weather|mausam|mosam|tomorrow|ka|ki|ke)\b|[?.!,]|$)/i.exec(
+    message,
+  );
+  if (m1?.[1]) return m1[1].trim();
+  const m2 = /\b([a-zA-Z][a-zA-Z-]{2,24})\s+(?:weather|mausam|mosam|temperature|ka\s+mausam|ka\s+mosam)\b/i.exec(
+    message,
+  );
+  if (m2?.[1] && !/^(today|todays|current|live|the|what|how|aj|aaj)$/i.test(m2[1])) {
+    return m2[1].trim();
+  }
+  return 'Karachi';
+}
+
+async function fetchLiveWeatherBlock(message: string): Promise<string> {
+  if (!WEATHER_INTENT_RE.test(message)) return '';
+  const city = extractCityForWeather(message);
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`,
+      { signal: controller.signal },
+    );
+    if (!geoRes.ok) {
+      clearTimeout(timer);
+      return '';
+    }
+    const geo = (await geoRes.json()) as {
+      results?: Array<{ name: string; country?: string; latitude: number; longitude: number }>;
+    };
+    const loc = geo.results?.[0];
+    if (!loc) {
+      clearTimeout(timer);
+      return '';
+    }
+    const wxRes = await fetch(
+      `https://api.open-meteo.com/v1/forecast?latitude=${loc.latitude}&longitude=${loc.longitude}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=1`,
+      { signal: controller.signal },
+    );
+    clearTimeout(timer);
+    if (!wxRes.ok) return '';
+    const wx = (await wxRes.json()) as {
+      current?: {
+        temperature_2m?: number;
+        apparent_temperature?: number;
+        relative_humidity_2m?: number;
+        wind_speed_10m?: number;
+        weather_code?: number;
+      };
+      daily?: { temperature_2m_max?: number[]; temperature_2m_min?: number[] };
+    };
+    const c = wx.current;
+    if (!c) return '';
+    const cond = WMO_CONDITIONS[c.weather_code ?? -1] || 'Clear / Mild';
+    const hi = wx.daily?.temperature_2m_max?.[0];
+    const lo = wx.daily?.temperature_2m_min?.[0];
+    return (
+      `\n\n[LIVE WEATHER DATA — Open-Meteo]\n` +
+      `Location: ${loc.name}${loc.country ? `, ${loc.country}` : ''}\n` +
+      `Condition: ${cond}\n` +
+      `Temperature: ${c.temperature_2m}°C (feels like ${c.apparent_temperature}°C)\n` +
+      (hi !== undefined && lo !== undefined ? `Today High / Low: ${hi}°C / ${lo}°C\n` : '') +
+      `Humidity: ${c.relative_humidity_2m}%\n` +
+      `Wind: ${c.wind_speed_10m} km/h\n` +
+      `Use this exact live weather data to answer the user directly and naturally.`
+    );
+  } catch {
+    return '';
+  }
+}
+
+function buildLiveDateBlock(): string {
+  const now = new Date();
+  const formatted = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Karachi',
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(now);
+  return `\n\n[LIVE DATE & TIME]\nCurrent real-time date and time: ${formatted} (PKT, Asia/Karachi). Always use this exact date, weekday, and time whenever the user asks about today's date, day, or time.`;
+}
+
+function buildSystemPrompt(baseSystemPrompt: string, hits: RetrievalHit[], liveExtra = ''): string {
+  const withTime = `${baseSystemPrompt}${buildLiveDateBlock()}${liveExtra}`;
+  if (hits.length === 0) return withTime;
 
   const contextBlock = hits
     .map(
@@ -44,7 +153,7 @@ function buildSystemPrompt(baseSystemPrompt: string, hits: RetrievalHit[]): stri
     .join('\n\n---\n\n');
 
   return (
-    `${baseSystemPrompt}\n\n` +
+    `${withTime}\n\n` +
     `Use the following retrieved personal files/notes when relevant and cite them inline as [1], [2], etc.:\n\n` +
     contextBlock
   );
@@ -160,7 +269,8 @@ export async function generateWithFailover(
     history.length > 0
       ? '\n\nContinue this ongoing conversation directly using the prior messages above. Never greet or reset with "How can I help?"; if the user sends a short follow-up like "?" or "explain", directly clarify or expand on the previous topic.'
       : '';
-  const systemPrompt = buildSystemPrompt(baseSystemPrompt + continuityNote, hits);
+  const liveWeather = await fetchLiveWeatherBlock(userMessage);
+  const systemPrompt = buildSystemPrompt(baseSystemPrompt + continuityNote, hits, liveWeather);
   const simpleHistory = history.map((m) => ({ role: m.role, content: m.content }));
   let hadError = false;
 
