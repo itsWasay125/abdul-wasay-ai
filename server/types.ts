@@ -144,6 +144,9 @@ export interface AgentRoomMessage {
   visibleTo?: string[];
   hiddenFrom?: string[];
   seenBy?: string[];
+  deleted?: boolean;
+  deletedBy?: string;
+  deletedAt?: string;
 }
 
 export interface RoomParticipant {
@@ -186,6 +189,13 @@ export interface GithubAccount {
   connectedBy?: string;
 }
 
+export interface RoomBroadcastCall {
+  id: string;
+  from: string;
+  message: string;
+  createdAt: string;
+}
+
 export interface AppState {
   documents: KnowledgeDocument[];
   chunks: DocumentChunk[];
@@ -200,4 +210,5 @@ export interface AppState {
   roomMembers: RoomParticipant[];
   invites: RoomInvite[];
   githubAccounts?: Record<string, GithubAccount>;
+  activeBroadcast?: RoomBroadcastCall | null;
 }

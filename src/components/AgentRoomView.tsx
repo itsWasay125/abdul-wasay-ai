@@ -17,6 +17,8 @@ import {
   MessageCircle,
   Moon,
   PanelLeft,
+  PhoneCall,
+  PhoneOff,
   Plus,
   Sun,
   Trash2,
@@ -28,7 +30,13 @@ import { apiRequest } from '../api';
 import { EmojiPicker } from './EmojiPicker';
 import { MarkdownText } from './MarkdownText';
 import { ThinkingIndicator } from './ThinkingIndicator';
-import type { AgentRoomMessage, AgentRoomSummary, RoomInvite, RoomParticipant } from '../types';
+import type {
+  AgentRoomMessage,
+  AgentRoomSummary,
+  RoomBroadcastCall,
+  RoomInvite,
+  RoomParticipant,
+} from '../types';
 
 export type TargetAgentOption = 'planner' | 'coder' | 'reviewer' | 'none';
 type AudienceMode = 'everyone' | 'only' | 'hide';
@@ -76,7 +84,7 @@ function isRecentlyActive(lastSeenAt: string): boolean {
 
 function messageSignature(list: AgentRoomMessage[]): string {
   if (list.length === 0) return '';
-  return list.map((m) => `${m.id}:${m.seenBy?.length ?? 0}`).join(',');
+  return list.map((m) => `${m.id}:${m.seenBy?.length ?? 0}:${m.deleted ? 1 : 0}`).join(',');
 }
 
 // Soft 2-tone notification chime via Web Audio API (zero external audio files)
@@ -111,6 +119,42 @@ function playNotificationChime(): void {
     }
   } catch {
     // Ignore if browser blocks audio before first user gesture
+  }
+}
+
+// Classic dual-tone phone ring burst (440Hz + 480Hz) for Owner Broadcast Calls
+function playPhoneRingBurst(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx) sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume();
+    }
+    const now = sharedAudioCtx.currentTime;
+    const pulses = [
+      { start: 0, dur: 0.35 },
+      { start: 0.45, dur: 0.35 },
+    ];
+    for (const p of pulses) {
+      for (const freq of [440, 480]) {
+        const osc = sharedAudioCtx.createOscillator();
+        const gain = sharedAudioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + p.start);
+        gain.gain.setValueAtTime(0.0001, now + p.start);
+        gain.gain.exponentialRampToValueAtTime(0.11, now + p.start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + p.start + p.dur);
+        osc.connect(gain);
+        gain.connect(sharedAudioCtx.destination);
+        osc.start(now + p.start);
+        osc.stop(now + p.start + p.dur + 0.02);
+      }
+    }
+  } catch {
+    // Ignore if browser blocks audio before first gesture
   }
 }
 
@@ -231,6 +275,15 @@ export function AgentRoomView({
     roomId?: string;
   } | null>(null);
   const alertTimerRef = useRef<number | null>(null);
+
+  // Owner-only Broadcast Ring Call state + Incoming Call modal for all other users
+  const [showRingDrawer, setShowRingDrawer] = useState(false);
+  const [ringMessage, setRingMessage] = useState('Namaz ka time ho gaya hai');
+  const [sendingRing, setSendingRing] = useState(false);
+  const [incomingCall, setIncomingCall] = useState<RoomBroadcastCall | null>(null);
+  const handledCallIdsRef = useRef<Set<string>>(new Set());
+  const ringIntervalRef = useRef<number | null>(null);
+  const ringAutoStopRef = useRef<number | null>(null);
 
   // Composer state
   const [input, setInput] = useState('');
@@ -363,6 +416,74 @@ export function AgentRoomView({
     });
   }
 
+  function stopIncomingRing() {
+    if (ringIntervalRef.current) {
+      window.clearInterval(ringIntervalRef.current);
+      ringIntervalRef.current = null;
+    }
+    if (ringAutoStopRef.current) {
+      window.clearTimeout(ringAutoStopRef.current);
+      ringAutoStopRef.current = null;
+    }
+    setIncomingCall(null);
+  }
+
+  function triggerIncomingCall(call: RoomBroadcastCall) {
+    if (handledCallIdsRef.current.has(call.id)) return;
+    handledCallIdsRef.current.add(call.id);
+    setIncomingCall(call);
+    showDesktopNotification(`Incoming Call · ${call.from}`, call.message);
+    if (soundEnabledRef.current) {
+      playPhoneRingBurst();
+      if (ringIntervalRef.current) window.clearInterval(ringIntervalRef.current);
+      ringIntervalRef.current = window.setInterval(() => {
+        if (soundEnabledRef.current) playPhoneRingBurst();
+      }, 2200);
+    }
+    if (ringAutoStopRef.current) window.clearTimeout(ringAutoStopRef.current);
+    ringAutoStopRef.current = window.setTimeout(() => {
+      if (ringIntervalRef.current) {
+        window.clearInterval(ringIntervalRef.current);
+        ringIntervalRef.current = null;
+      }
+    }, 25_000);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (ringIntervalRef.current) window.clearInterval(ringIntervalRef.current);
+      if (ringAutoStopRef.current) window.clearTimeout(ringAutoStopRef.current);
+    };
+  }, []);
+
+  async function handleSendBroadcastRing(e: FormEvent) {
+    e.preventDefault();
+    if (!isOwner || sendingRing || !ringMessage.trim()) return;
+    setSendingRing(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{
+        broadcast: RoomBroadcastCall;
+        roomId: string;
+        messages: AgentRoomMessage[];
+        rooms: AgentRoomSummary[];
+      }>('/api/agent-room/broadcast-call', {
+        method: 'POST',
+        body: JSON.stringify({ roomId: activeRoomId, message: ringMessage.trim() }),
+      });
+      handledCallIdsRef.current.add(res.broadcast.id);
+      knownIdsRef.current = new Set(res.messages.map((m) => m.id));
+      roomCacheRef.current.set(res.roomId, res.messages);
+      setRoomMessages(res.messages);
+      setRooms(res.rooms);
+      setShowRingDrawer(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Broadcast call failed');
+    } finally {
+      setSendingRing(false);
+    }
+  }
+
   // Close audience popover on outside click or Escape
   useEffect(() => {
     if (!audienceOpen) return;
@@ -455,9 +576,18 @@ export function AgentRoomView({
         messages: AgentRoomMessage[];
         rooms: AgentRoomSummary[];
         participants: RoomParticipant[];
+        activeBroadcast?: RoomBroadcastCall | null;
       }>(reqUrl, { skipAuth })
         .then((res) => {
           if (sendingRef.current) return;
+
+          if (
+            res.activeBroadcast &&
+            normName(res.activeBroadcast.from) !== normName(currentName) &&
+            !handledCallIdsRef.current.has(res.activeBroadcast.id)
+          ) {
+            triggerIncomingCall(res.activeBroadcast);
+          }
 
           // Detect incoming messages in current room OR other rooms/DMs
           let shouldNotify = false;
@@ -1226,6 +1356,18 @@ export function AgentRoomView({
             {!guestMode && isOwner ? (
               <button
                 type="button"
+                onClick={() => setShowRingDrawer((v) => !v)}
+                title="Ring everyone in Agent Room with an urgent call alert"
+                className="h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[13px] font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <PhoneCall className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Ring All</span>
+              </button>
+            ) : null}
+
+            {!guestMode && isOwner ? (
+              <button
+                type="button"
                 onClick={() => setShowInvite((v) => !v)}
                 className="h-9 px-3 rounded-lg bg-[var(--accent)] text-[var(--accent-ink)] text-[13px] font-medium flex items-center gap-1.5 cursor-pointer hover:opacity-90 transition-opacity"
               >
@@ -1322,6 +1464,41 @@ export function AgentRoomView({
               </div>
             </form>
           </div>
+        ) : null}
+
+        {/* Owner Broadcast Ring Drawer */}
+        {!guestMode && isOwner && showRingDrawer ? (
+          <form
+            onSubmit={handleSendBroadcastRing}
+            className="px-4 sm:px-6 py-3.5 border-b border-[var(--border-strong)] bg-[var(--surface-2)]/70 shrink-0"
+          >
+            <div className="max-w-[820px] mx-auto flex flex-wrap items-center gap-2">
+              <PhoneCall className="w-4 h-4 text-emerald-500 shrink-0" />
+              <input
+                type="text"
+                required
+                value={ringMessage}
+                onChange={(e) => setRingMessage(e.target.value)}
+                placeholder="Alert message (e.g. Namaz ka time ho gaya hai)"
+                className="flex-1 min-w-[220px] h-9 px-3 rounded-lg bg-[var(--bg)] border border-[var(--border-strong)] text-[14px] text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              />
+              <button
+                type="submit"
+                disabled={sendingRing || !ringMessage.trim()}
+                className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[13.5px] font-medium disabled:opacity-40 cursor-pointer"
+              >
+                {sendingRing ? 'Ringing...' : 'Ring Everyone Now'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRingDrawer(false)}
+                className="h-9 px-2.5 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                aria-label="Close ring panel"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </form>
         ) : null}
 
         {/* Invite Drawer (Owner Only) */}
@@ -1491,7 +1668,7 @@ export function AgentRoomView({
                 }
 
                 const isMe = m.senderType === 'user' && normName(m.senderName) === normName(currentName);
-                const canDeleteMsg = !m.id.startsWith('pending-') && (isOwner || isMe);
+                const canDeleteMsg = !m.deleted && !m.id.startsWith('pending-') && (isOwner || isMe);
                 const seenList = (m.seenBy ?? []).filter(
                   (u) => normName(u) !== normName(m.senderName),
                 );
@@ -1527,15 +1704,29 @@ export function AgentRoomView({
                             </button>
                           ) : null}
                         </div>
-                        <div
-                          className={`rounded-2xl px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap ${
-                            isMe
-                              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                              : 'bg-[var(--surface)] border border-[var(--border-strong)] text-[var(--text)]'
-                          }`}
-                        >
-                          {m.content}
-                        </div>
+                        {m.deleted ? (
+                          <div className="rounded-2xl px-4 py-2.5 bg-[var(--surface)] border border-dashed border-[var(--border-strong)] text-[14px] text-[var(--muted)] space-y-1.5">
+                            <div className="italic">This message was deleted</div>
+                            {isOwner && m.content ? (
+                              <div className="pt-1.5 border-t border-[var(--border)] text-[13px] not-italic text-[var(--text)] whitespace-pre-wrap">
+                                <span className="font-mono text-[11.5px] text-[var(--muted)] block mb-0.5">
+                                  Owner audit · deleted by {m.deletedBy || m.senderName}
+                                </span>
+                                {m.content}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <div
+                            className={`rounded-2xl px-4 py-3 text-[15px] leading-relaxed whitespace-pre-wrap ${
+                              isMe
+                                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                                : 'bg-[var(--surface)] border border-[var(--border-strong)] text-[var(--text)]'
+                            }`}
+                          >
+                            {m.content}
+                          </div>
+                        )}
                         {isMe && !m.id.startsWith('pending-') ? (
                           <div className="flex items-center justify-end gap-1 text-[11.5px] text-[var(--muted)]">
                             {seenList.length > 0 ? (
@@ -1618,7 +1809,21 @@ export function AgentRoomView({
                           ) : null}
                         </div>
                         <div className="pl-1">
-                          <MarkdownText content={m.content} />
+                          {m.deleted ? (
+                            <div className="rounded-xl px-4 py-2.5 bg-[var(--surface)] border border-dashed border-[var(--border-strong)] text-[14px] text-[var(--muted)] space-y-1.5">
+                              <div className="italic">This message was deleted</div>
+                              {isOwner && m.content ? (
+                                <div className="pt-1.5 border-t border-[var(--border)] not-italic text-[var(--text)]">
+                                  <span className="font-mono text-[11.5px] text-[var(--muted)] block mb-1">
+                                    Owner audit · deleted by {m.deletedBy || 'Owner'}
+                                  </span>
+                                  <MarkdownText content={m.content} />
+                                </div>
+                              ) : null}
+                            </div>
+                          ) : (
+                            <MarkdownText content={m.content} />
+                          )}
                         </div>
                       </div>
                     )}
@@ -1815,6 +2020,40 @@ export function AgentRoomView({
           </div>
         </form>
       </div>
+
+      {/* Incoming Owner Broadcast Call Modal (for all other users) */}
+      {incomingCall ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-[380px] rounded-2xl bg-[var(--surface)] border border-[var(--border-strong)] p-6 text-center space-y-5 shadow-2xl">
+            <div className="w-16 h-16 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-500 flex items-center justify-center mx-auto">
+              <PhoneCall className="w-7 h-7" />
+            </div>
+            <div className="space-y-1.5">
+              <div className="text-[12.5px] font-mono text-emerald-500 uppercase tracking-wide">
+                Incoming Call Alert
+              </div>
+              <h2 className="text-[20px] font-semibold text-[var(--text)]">
+                {incomingCall.from}
+              </h2>
+              <p className="text-[16px] text-[var(--text)] bg-[var(--surface-2)] border border-[var(--border)] rounded-xl px-4 py-3 mt-2">
+                {incomingCall.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={stopIncomingRing}
+              className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[15px] font-semibold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <PhoneOff className="w-4 h-4" />
+              <span>Got it · Stop Ringing</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

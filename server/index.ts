@@ -1002,7 +1002,17 @@ function sanitizeMessagesForActor(
       if (minCreatedAt && m.createdAt < minCreatedAt) return false;
       return true;
     })
-    .map((m) => (isOwner ? m : { ...m, providerUsed: undefined }));
+    .map((m) => {
+      if (isOwner) return m;
+      if (m.deleted) {
+        return {
+          ...m,
+          content: '',
+          providerUsed: undefined,
+        };
+      }
+      return { ...m, providerUsed: undefined };
+    });
 }
 
 function summarizeRoomsForActor(rooms: AgentRoom[], actor: RoomActor) {
@@ -1202,13 +1212,56 @@ app.get('/api/agent-room', async (req, res) => {
 
   const latestRoom = store.state.agentRooms.find((r) => r.id === room.id) ?? room;
   const visibleMessages = sanitizeMessagesForActor(latestRoom.messages, actor.name, actor.isOwner, latestRoom);
+  const bc = store.state.activeBroadcast;
+  const recentBroadcast =
+    bc && Date.now() - (Date.parse(bc.createdAt) || 0) < 60_000 ? bc : null;
   res.json({
     roomId: room.id,
     messages: visibleMessages,
     agentRoom: visibleMessages,
     rooms: summarizeRoomsForActor(store.state.agentRooms, actor),
     participants: store.state.roomMembers,
+    activeBroadcast: recentBroadcast,
   });
+});
+
+app.post('/api/agent-room/broadcast-call', requireOwner, async (req, res) => {
+  const message = String(req.body?.message ?? '').trim().slice(0, 200) || 'Attention everyone';
+  const requestedRoomId = typeof req.body?.roomId === 'string' ? req.body.roomId : DEFAULT_ROOM_ID;
+  const ownerName = (res.locals.userName as string) || 'Abdul Wasay';
+  const ownerActor: RoomActor = { name: ownerName, role: 'owner', isOwner: true };
+
+  const outcome = await store.mutateAndSave(() => {
+    const now = new Date().toISOString();
+    const broadcast = {
+      id: `call_${crypto.randomBytes(5).toString('hex')}`,
+      from: ownerName,
+      message,
+      createdAt: now,
+    };
+    store.state.activeBroadcast = broadcast;
+
+    const room = getOrEnsureRoom(requestedRoomId);
+    const sysEntry: AgentRoomMessage = {
+      id: `sys_${crypto.randomBytes(5).toString('hex')}`,
+      roomId: room.id,
+      senderType: 'system',
+      senderName: 'System',
+      content: `Call Alert from ${ownerName}: ${message}`,
+      createdAt: now,
+    };
+    room.messages = mergeMessagesById(room.messages, [sysEntry]);
+    room.updatedAt = now;
+
+    return {
+      broadcast,
+      roomId: room.id,
+      messages: sanitizeMessagesForActor(room.messages, ownerName, true, room),
+      rooms: summarizeRoomsForActor(store.state.agentRooms, ownerActor),
+    };
+  });
+
+  res.json({ ok: true, ...outcome });
 });
 
 app.post('/api/agent-room/join', async (req, res) => {
@@ -1535,7 +1588,7 @@ app.post('/api/agent-room/message', async (req, res) => {
     // enforce joinedAt cutoff when shareHistory is false, and never leak private messages across audiences)
     const history: ChatMessage[] = active.messages
       .filter((m) => {
-        if (m.senderType === 'system' || m.id === userEntry.id) return false;
+        if (m.senderType === 'system' || m.id === userEntry.id || m.deleted) return false;
         if (!canSeeMessage(m, actor.name)) return false;
         if (minCreatedAt && m.createdAt < minCreatedAt) return false;
         if (!isContextMessageSafeForAudience(m)) return false;
@@ -1633,8 +1686,11 @@ app.delete('/api/agent-room/messages/:msgId', async (req, res) => {
       (msg.senderType === 'user' && normName(msg.senderName) === normName(actor.name));
     if (!canDelete) return { status: 403 as const, error: 'You can only delete your own messages' };
 
-    room.messages = room.messages.filter((m) => m.id !== msgId);
-    room.updatedAt = new Date().toISOString();
+    // Soft-delete WhatsApp-style: non-owners see "This message was deleted", Owner retains original content
+    msg.deleted = true;
+    msg.deletedBy = actor.name;
+    msg.deletedAt = new Date().toISOString();
+    room.updatedAt = msg.deletedAt;
     return {
       status: 200 as const,
       roomId: room.id,

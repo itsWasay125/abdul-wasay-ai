@@ -120,6 +120,9 @@ export interface AgentRoomMessage {
   visibleTo?: string[];
   hiddenFrom?: string[];
   seenBy?: string[];
+  deleted?: boolean;
+  deletedBy?: string;
+  deletedAt?: string;
 }
 
 export interface RoomParticipant {
@@ -149,6 +152,13 @@ export interface RoomInvite {
   createdAt: string;
   acceptedBy?: string;
   acceptedAt?: string;
+}
+
+export interface RoomBroadcastCall {
+  id: string;
+  from: string;
+  message: string;
+  createdAt: string;
 }
 
 export interface PublicGithubAccount {
