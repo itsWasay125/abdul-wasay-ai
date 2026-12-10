@@ -542,6 +542,7 @@ export function AgentRoomView({
         roomId: string;
         messages: AgentRoomMessage[];
         rooms: AgentRoomSummary[];
+        pushed?: number;
       }>('/api/agent-room/broadcast-call', {
         method: 'POST',
         body: JSON.stringify({ roomId: activeRoomId, message: ringMessage.trim() }),
@@ -552,6 +553,12 @@ export function AgentRoomView({
       setRoomMessages(res.messages);
       setRooms(res.rooms);
       setShowRingDrawer(false);
+      const count = res.pushed ?? 0;
+      setPushHint(
+        count > 0
+          ? `Call alert sent · Push delivered to ${count} background device${count === 1 ? '' : 's'}.`
+          : 'Call alert sent to open tabs · 0 background push devices subscribed yet (users must click "Enable Push" once).',
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Broadcast call failed');
     } finally {

@@ -67,7 +67,7 @@ export function NamazView({ isOwner }: NamazViewProps) {
     setError(null);
     setNotice(null);
     try {
-      await apiRequest('/api/agent-room/broadcast-call', {
+      const res = await apiRequest<{ pushed?: number }>('/api/agent-room/broadcast-call', {
         method: 'POST',
         body: JSON.stringify({
           message: `${prayer.name} ki namaz ka time ho gaya hai (${format12h(prayer.namaz)} Karachi)`,
@@ -75,7 +75,12 @@ export function NamazView({ isOwner }: NamazViewProps) {
           hadith: prayer.hadith,
         }),
       });
-      setNotice(`Call alert sent to all users for ${prayer.name} Namaz`);
+      const count = res.pushed ?? 0;
+      setNotice(
+        count > 0
+          ? `${prayer.name} alert sent · Push delivered to ${count} device${count === 1 ? '' : 's'}`
+          : `${prayer.name} alert sent to active tabs · 0 background push devices (teammates must click "Enable Push" once)`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to ring users');
     } finally {
